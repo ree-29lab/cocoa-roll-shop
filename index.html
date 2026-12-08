@@ -1,0 +1,2297 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<meta name="theme-color" content="#1a120c">
+<title>可可卷铺</title>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;width:100%;height:100%;background:#1a120c;color:#f4e4c4;
+  font-family:Nunito,"PingFang SC","Noto Sans SC",sans-serif;overflow:hidden}
+body{display:flex;align-items:center;justify-content:center;touch-action:none}
+#game-root{width:100%;height:100%;display:flex;align-items:center;justify-content:center}
+canvas{max-width:100%;max-height:100%}
+</style>
+</head>
+<body>
+<main id="game-root" aria-label="可可卷铺游戏"></main>
+<script>
+const W = 960;
+const H = 540;
+const SAVE_KEY = "cocoa-roll-v1";
+const TOTAL_LEVELS = 8;
+const STOCK_MAX = 8;
+
+const ITEMS = [
+    { id: "caramel",  name: "焦糖",   nameEn: "Caramel",     color: "#e0892d", dark: "#a85a12" },
+    { id: "marsh",    name: "棉花糖", nameEn: "Marshmallow", color: "#f7f2ea", dark: "#d9cfc2" },
+    { id: "nut",      name: "坚果",   nameEn: "Nuts",        color: "#c48a3a", dark: "#7a4e16" },
+    { id: "berry",    name: "浆果",   nameEn: "Berry",       color: "#c23b55", dark: "#7d1830" },
+    { id: "cream",    name: "奶油",   nameEn: "Cream",       color: "#ece0bd", dark: "#b8a878" },
+    { id: "sprinkle", name: "彩屑",   nameEn: "Sprinkles",   color: "#5aa7d6", dark: "#2d6f99" },
+    { id: "gold",     name: "金箔",   nameEn: "Gold Leaf",   color: "#f0c84a", dark: "#b88912" },
+];
+const SKINS  = ["#f3c7a0", "#e0a67a", "#c68642", "#8d5524", "#f6d3b4"];
+const HAIRS  = ["#2b2118", "#6b3a22", "#c9a227", "#4a3728", "#1d1a17", "#a33b3b"];
+const SHIRTS = ["#3d6ea8", "#c4522a", "#2f8f6b", "#7a4e9a", "#b23a48", "#d08a2a"];
+const SLOTS = [248, 468, 688];
+
+/* ============================= 音效 ============================= */
+const Sound = {
+    ctx: null, master: null,
+    ensure() {
+        if (this.ctx) return this.ctx;
+        try {
+            const Ctx = window.AudioContext || window.webkitAudioContext;
+            if (!Ctx) return null;
+            this.ctx = new Ctx();
+            this.master = this.ctx.createGain();
+            this.master.gain.value = 0.55;
+            this.master.connect(this.ctx.destination);
+        } catch (e) { return null; }
+        return this.ctx;
+    },
+    resume() {
+        const c = this.ctx || this.ensure();
+        if (c && c.state === "suspended") void c.resume();
+    },
+    tone(freq, dur, type = "square", gain = 0.06, slideTo = null, delay = 0) {
+        const c = this.ensure(); if (!c) return;
+        const t0 = c.currentTime + delay;
+        const o = c.createOscillator();
+        const g = c.createGain();
+        o.type = type;
+        o.frequency.setValueAtTime(Math.max(20, freq), t0);
+        if (slideTo) o.frequency.exponentialRampToValueAtTime(Math.max(20, slideTo), t0 + dur);
+        g.gain.setValueAtTime(0.0001, t0);
+        g.gain.exponentialRampToValueAtTime(Math.max(0.0002, gain), t0 + 0.012);
+        g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+        o.connect(g); g.connect(this.master);
+        o.start(t0); o.stop(t0 + dur + 0.03);
+    },
+    noise(dur, gain = 0.1, from = 4000, to = 400, delay = 0) {
+        const c = this.ensure(); if (!c) return;
+        const t0 = c.currentTime + delay;
+        const len = Math.max(1, Math.floor(c.sampleRate * dur));
+        const buf = c.createBuffer(1, len, c.sampleRate);
+        const d = buf.getChannelData(0);
+        for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len);
+        const src = c.createBufferSource(); src.buffer = buf;
+        const f = c.createBiquadFilter();
+        f.type = "bandpass";
+        f.frequency.setValueAtTime(from, t0);
+        f.frequency.exponentialRampToValueAtTime(Math.max(60, to), t0 + dur);
+        f.Q.value = 1.1;
+        const g = c.createGain();
+        g.gain.setValueAtTime(gain, t0);
+        g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+        src.connect(f); f.connect(g); g.connect(this.master);
+        src.start(t0); src.stop(t0 + dur);
+    }
+};
+const SFX = {
+    tap()      { Sound.tone(460, 0.06, "square", 0.045); },
+    slice()    { Sound.noise(0.13, 0.16, 3400, 500); Sound.tone(210, 0.05, "triangle", 0.05); },
+    add()      { Sound.tone(520, 0.07, "square", 0.05); Sound.tone(720, 0.06, "square", 0.03, null, 0.06); },
+    remove()   { Sound.tone(300, 0.07, "square", 0.04, 170); },
+    wrap()     { Sound.tone(300, 0.18, "triangle", 0.06, 640); },
+    side()     { Sound.tone(600, 0.06, "square", 0.04); },
+    trash()    { Sound.noise(0.2, 0.12, 1300, 200); },
+    ok()       { Sound.tone(660, 0.09, "square", 0.055); Sound.tone(990, 0.12, "square", 0.045, null, 0.07); },
+    perfect()  { [880, 1108, 1320].forEach((f, i) => Sound.tone(f, 0.1, "triangle", 0.045, null, i * 0.06)); },
+    bad()      { Sound.tone(200, 0.24, "sawtooth", 0.07, 90); },
+    coin()     { Sound.tone(1200, 0.07, "square", 0.035); Sound.tone(1600, 0.08, "square", 0.03, null, 0.05); },
+    thiefIn()  { Sound.tone(760, 0.1, "sawtooth", 0.05, 260); Sound.tone(300, 0.12, "sawtooth", 0.04, 180, 0.1); },
+    catch()    { Sound.tone(170, 0.14, "square", 0.09, 70); Sound.noise(0.18, 0.1, 900, 200); },
+    steal()    { Sound.tone(430, 0.28, "sawtooth", 0.07, 110); },
+    click()    { Sound.tone(520, 0.05, "square", 0.05); },
+    buy()      { [523, 659, 784, 1046].forEach((f, i) => Sound.tone(f, 0.1, "triangle", 0.05, null, i * 0.07)); },
+    fail()     { Sound.tone(160, 0.13, "square", 0.06, 110); },
+    menu()     { Sound.tone(392, 0.08, "square", 0.05); Sound.tone(523, 0.1, "square", 0.04, null, 0.08); },
+    restock()  { [660, 880, 1040].forEach((f, i) => Sound.tone(f, 0.09, "triangle", 0.05, null, i * 0.07)); },
+    reset()    { Sound.tone(330, 0.15, "square", 0.06, 120); Sound.tone(220, 0.22, "triangle", 0.05, 90, 0.14); },
+    ticket()   {
+        [523, 659, 784, 1046, 1318].forEach((f, i) => Sound.tone(f, 0.18, "triangle", 0.05, null, i * 0.12));
+        Sound.noise(0.6, 0.06, 6000, 800, 0.1);
+    },
+};
+
+/* ============================= 多语言 ============================= */
+const REP_ZH = ["初出茅庐", "新晋口碑店", "街区明星店", "人气金牌店", "城市传奇名店"];
+const REP_EN = ["Newcomer", "Rising Star", "Neighborhood Hit", "Golden Shop", "City Legend"];
+
+const I18N = {
+    zh: {
+        title: "可可卷铺",
+        subtitle: "从街角小店，做到城市招牌",
+        help1: "看窗口订单：刨可可、选配料、卷起来，再递给客人",
+        help2: "完成主线关卡，解锁永久无限营业",
+        stats: (g) => `店铺名誉 ${g.save.trophies * 10} · ${repName(g)} · 金币 ${g.save.coinsBank}`,
+        progress: (n, t) => `主线进度 ${n} / ${t}`,
+        btnStart: "开始主线",
+        btnStartSub: (n, b) => `共 ${n} 关 · 最好 ${b} 金币`,
+        btnContinue: "继续主线",
+        btnContinueSub: (n, t) => `从第 ${n}/${t} 关继续`,
+        btnReplay: "重玩主线",
+        btnReplaySub: (n) => `共 ${n} 关`,
+        btnEndless: "进入无限模式",
+        btnEndlessSub: (b) => b ? `最好纪录 第 ${b} 班` : "尚未挑战",
+        btnShop: "荣誉商城",
+        btnShopSub: (n) => `购买奖杯提升店铺名誉 · ${n} 座`,
+        btnInstall: "下载 / 安装游戏",
+        btnInstallSub: "添加到设备，随时继续营业",
+
+        hudCampaign: (d, t) => `主线 ${d}/${t} 关`,
+        hudEndless: (n) => `无限 · 第 ${n} 班`,
+        hudCoins: (n) => `金币 ${n}`,
+        hudGoal: (n) => `目标 ${n}`,
+        hudPause: "暂停",
+
+        toastStart: "看窗口订单：刨可可、加料、卷好再递",
+        needWrap: "先把饼卷起来",
+        wrongOrder: "不是这单要的",
+        alreadyWrapped: "已经卷好了",
+        noSpace: "饼皮上放不下了",
+        cocoaFull: "可可已经堆满了",
+        crepeEmpty: "饼还是空的",
+        wrapFirst: "先卷好再配小食",
+        tossed: "倒掉，重新做",
+        perfectMsg: "客人眼睛亮了",
+        servedMsg: "递出去了",
+        wrongFloat: "做错了",
+        leftMsg: "走了",
+        resumeMsg: "继续营业！",
+        homeToast: "回到主页 · 金币已保存",
+
+        thiefWarn: "有小偷！快点他",
+        chased: "赶走了",
+        robbed: "被偷了",
+
+        btnWrap: "卷起来",
+        btnWrapSub: "把饼卷成卷",
+        btnWrapDone: "已卷好",
+        btnPuffs: "脆球",
+        btnShake: "奶昔",
+        btnTrash: "倒掉",
+        btnTrashLong: "倒掉重做",
+        btnRestock: "补货",
+        restockToast: "配料已补满",
+        restockPoor: (n) => `补货还差 ${n} 金币`,
+        stockFull: "配料还是满的",
+        outOfStock: "没货了，点补货",
+        shaveHint: "点这里刨可可",
+        boardLabel: "案板",
+        boardEmpty: "空饼皮，等你动手",
+        rollName: "可可卷",
+        cocoaN: (n) => `可可 ×${n}`,
+        cocoaChip: (n) => `可可×${n}`,
+        sidePuffs: "脆球",
+        sideShake: "奶昔",
+
+        pausedTitle: "营业暂停",
+        pausedHint: "客人的耐心和关卡时间都已停住",
+        btnResume: "继续营业",
+        btnResumeSub: "点击后恢复计时",
+        btnHome: "回到首页",
+        btnHomeSub: "本班金币会保存",
+        homeBtn: "⌂ 主页",
+
+        dayFinal: "主线全部通关！",
+        dayClear: "这一关通过了",
+        dayFail: "没达到目标",
+        dayAllFail: "客人都跑了",
+        modeCampaign: (d, t) => `主线第 ${d}/${t} 关`,
+        modeEndless: (n) => `无限模式第 ${n} 班`,
+        dayLine: (m, s, p, mi) => `${m} · 做出 ${s} 份 · 完美 ${p} · 失误 ${mi}`,
+        dayCoins: (e, goal) => `${e} / ${goal} 金币`,
+        calmName: "更有耐心",
+        tipName: "小费更多",
+        maxedCalm: "耐心已满",
+        maxedTip: "小费已满",
+        lv: (n, m) => `等级 ${n}/${m}`,
+        dayHint: "本关结算时会自动暂停，升级或逛商城后再继续",
+        curCoins: (c) => `当前金币 ${c}`,
+        btnNext: "下一关",
+        btnRetry: "重试本关",
+        btnGoEndless: "进入无限模式",
+        btnKeepEndless: "继续无限营业",
+        actionSub: "准备好后再开始",
+        actionSubFinal: "主线奖励已永久解锁",
+        shopFromDay: (rep, n) => `店铺名誉 ${rep} · ${n} 座奖杯`,
+
+        shopTitle: "荣誉奖杯商城",
+        shopPocket: (c) => `口袋金币：${c}`,
+        shopFame: (rep, name) => `店铺名誉 ${rep} · ${name}`,
+        shopCount: (n) => `荣誉奖杯：${n} 座`,
+        shopInfo1: "每购买一座奖杯，店铺名誉永久增加 10 点。",
+        shopInfo2: "店铺等级越高，每份订单赚得越多。",
+        shopBuy: (c) => `购买荣誉奖杯 · ${c}`,
+        shopBuySub: "名誉 +10 · 永久保存",
+        shopLeave: "暂时离开",
+        shopLeaveSub: "返回游戏",
+        shopNote: "奖杯不会因重新开始关卡而消失",
+        shopBought: "荣誉奖杯已加入陈列柜！店铺名誉 +10",
+        shopPoor: (n) => `金币不够，还差 ${n} 枚`,
+
+        creatorTitle: "创作者模式",
+        patienceLbl: (s) => `客人耐心 ${s} 秒`,
+        livesLbl: (a, b) => `生命 ${a} / ${b}`,
+        cCoins: (n) => `金币 ${n}`,
+        cTime: (n) => `本班剩余 ${n} 秒`,
+        cTrophies: (n) => `奖杯（店铺等级）${n}`,
+        cTip: (n) => `小费等级 ${n} / 3`,
+        cCalm: (n) => `耐心等级 ${n} / 3`,
+        cProgress: (n, t) => `已完成关卡 ${n} / ${t}`,
+        creatorHint: "点击 − 和 + 调整；点金币数字直接输入",
+        goldBtn: "金币 +100",
+        timeBtn: "本班 +30 秒",
+        closeBtn: "关闭",
+        resetBtn: "重置所有数据",
+        resetConfirmTitle: "确定要重置所有数据吗？",
+        resetConfirmSub: "进度、金币、奖杯都会被清空",
+        resetConfirmYes: "确认重置",
+        resetConfirmNo: "取消",
+        resetDone: "已重置所有数据",
+        coinInputTip: "输入金币数 · 回车确认",
+
+        langBtn: "EN",
+
+        ticketTitle: "金券到手！",
+        ticketSub: "无尽模式已解锁",
+        ticketTap: "点击继续",
+    },
+    en: {
+        title: "Cocoa Roll Shop",
+        subtitle: "From a corner stall to a city landmark",
+        help1: "Read the window orders: shave cocoa, add toppings, wrap, then serve",
+        help2: "Clear the campaign to unlock permanent Endless mode",
+        stats: (g) => `Fame ${g.save.trophies * 10} · ${repName(g)} · Coins ${g.save.coinsBank}`,
+        progress: (n, t) => `Campaign progress ${n} / ${t}`,
+        btnStart: "Start Campaign",
+        btnStartSub: (n, b) => `${n} stages · Best ${b} coins`,
+        btnContinue: "Continue",
+        btnContinueSub: (n, t) => `From stage ${n}/${t}`,
+        btnReplay: "Replay Campaign",
+        btnReplaySub: (n) => `${n} stages`,
+        btnEndless: "Endless Mode",
+        btnEndlessSub: (b) => b ? `Best: shift ${b}` : "Not tried yet",
+        btnShop: "Trophy Shop",
+        btnShopSub: (n) => `Buy trophies to raise fame · ${n}`,
+        btnInstall: "Download / Install",
+        btnInstallSub: "Add it to your device",
+
+        hudCampaign: (d, t) => `Campaign ${d}/${t}`,
+        hudEndless: (n) => `Endless · Shift ${n}`,
+        hudCoins: (n) => `Coins ${n}`,
+        hudGoal: (n) => `Goal ${n}`,
+        hudPause: "Pause",
+
+        toastStart: "Read the orders: shave, top, wrap, serve",
+        needWrap: "Wrap it first",
+        wrongOrder: "Wrong order",
+        alreadyWrapped: "Already wrapped",
+        noSpace: "No room on the crepe",
+        cocoaFull: "Cocoa is full",
+        crepeEmpty: "The crepe is empty",
+        wrapFirst: "Wrap before adding sides",
+        tossed: "Tossed, start again",
+        perfectMsg: "Their eyes lit up",
+        servedMsg: "Served",
+        wrongFloat: "Wrong",
+        leftMsg: "Left",
+        resumeMsg: "Back to work!",
+        homeToast: "Back at the menu · coins saved",
+
+        thiefWarn: "A thief! Tap him!",
+        chased: "Chased off",
+        robbed: "Robbed",
+
+        btnWrap: "Wrap",
+        btnWrapSub: "Roll the crepe",
+        btnWrapDone: "Wrapped",
+        btnPuffs: "Puffs",
+        btnShake: "Shake",
+        btnTrash: "Toss",
+        btnTrashLong: "Toss it",
+        btnRestock: "Restock",
+        restockToast: "Ingredients refilled",
+        restockPoor: (n) => `Need ${n} more coins to restock`,
+        stockFull: "Stock is already full",
+        outOfStock: "Out of stock — restock!",
+        shaveHint: "Tap to shave cocoa",
+        boardLabel: "Board",
+        boardEmpty: "Empty crepe, your move",
+        rollName: "Cocoa Roll",
+        cocoaN: (n) => `Cocoa ×${n}`,
+        cocoaChip: (n) => `Cocoa×${n}`,
+        sidePuffs: "Puffs",
+        sideShake: "Shake",
+
+        pausedTitle: "Paused",
+        pausedHint: "Timers and patience are frozen",
+        btnResume: "Resume",
+        btnResumeSub: "The clock starts again",
+        btnHome: "Main Menu",
+        btnHomeSub: "Coins are saved",
+        homeBtn: "⌂ Menu",
+
+        dayFinal: "Campaign Complete!",
+        dayClear: "Stage clear",
+        dayFail: "Goal not reached",
+        dayAllFail: "Everyone walked out",
+        modeCampaign: (d, t) => `Campaign ${d}/${t}`,
+        modeEndless: (n) => `Endless shift ${n}`,
+        dayLine: (m, s, p, mi) => `${m} · Served ${s} · Perfect ${p} · Missed ${mi}`,
+        dayCoins: (e, goal) => `${e} / ${goal} coins`,
+        calmName: "More Patience",
+        tipName: "Bigger Tips",
+        maxedCalm: "Patience maxed",
+        maxedTip: "Tips maxed",
+        lv: (n, m) => `Lv ${n}/${m}`,
+        dayHint: "The game pauses here — upgrade or shop, then continue",
+        curCoins: (c) => `Coins ${c}`,
+        btnNext: "Next Stage",
+        btnRetry: "Retry",
+        btnGoEndless: "Go Endless",
+        btnKeepEndless: "Keep Going",
+        actionSub: "Start when you're ready",
+        actionSubFinal: "Campaign reward unlocked",
+        shopFromDay: (rep, n) => `Fame ${rep} · ${n} trophies`,
+
+        shopTitle: "Trophy Shop",
+        shopPocket: (c) => `Coins: ${c}`,
+        shopFame: (rep, name) => `Fame ${rep} · ${name}`,
+        shopCount: (n) => `Trophies: ${n}`,
+        shopInfo1: "Each trophy permanently adds 10 fame.",
+        shopInfo2: "Higher shop level means bigger payouts.",
+        shopBuy: (c) => `Buy trophy · ${c}`,
+        shopBuySub: "Fame +10 · saved forever",
+        shopLeave: "Leave",
+        shopLeaveSub: "Back to the game",
+        shopNote: "Trophies never disappear",
+        shopBought: "Trophy added to the cabinet! Fame +10",
+        shopPoor: (n) => `Not enough coins, need ${n} more`,
+
+        creatorTitle: "Creator Mode",
+        patienceLbl: (s) => `Patience ${s}s`,
+        livesLbl: (a, b) => `Lives ${a} / ${b}`,
+        cCoins: (n) => `Coins ${n}`,
+        cTime: (n) => `Shift time left ${n}s`,
+        cTrophies: (n) => `Trophies (shop level) ${n}`,
+        cTip: (n) => `Tip level ${n} / 3`,
+        cCalm: (n) => `Calm level ${n} / 3`,
+        cProgress: (n, t) => `Stages cleared ${n} / ${t}`,
+        creatorHint: "Tap − / + to adjust; tap coins to type",
+        goldBtn: "Coins +100",
+        timeBtn: "Shift +30s",
+        closeBtn: "Close",
+        resetBtn: "Reset All Data",
+        resetConfirmTitle: "Reset all data?",
+        resetConfirmSub: "Progress, coins and trophies will be cleared",
+        resetConfirmYes: "Reset",
+        resetConfirmNo: "Cancel",
+        resetDone: "All data reset",
+        coinInputTip: "Enter coins · press Enter",
+
+        langBtn: "中文",
+
+        ticketTitle: "Golden Ticket!",
+        ticketSub: "Endless Mode Unlocked",
+        ticketTap: "Tap to continue",
+    }
+};
+
+function T(g, key, ...args) {
+    const d = I18N[g.lang] || I18N.zh;
+    let v = d[key];
+    if (v === undefined) v = I18N.zh[key];
+    if (v === undefined) return key;
+    return typeof v === "function" ? v(...args) : v;
+}
+function repName(g) {
+    const t = g.save.trophies;
+    const i = t >= 12 ? 4 : t >= 7 ? 3 : t >= 3 ? 2 : t >= 1 ? 1 : 0;
+    return (g.lang === "en" ? REP_EN : REP_ZH)[i];
+}
+function itemName(g, it) {
+    return g.lang === "en" ? it.nameEn : it.name;
+}
+
+/* ============================= 存档 ============================= */
+function loadSave() {
+    const empty = {
+        best: 0, coinsBank: 0, tipLv: 0, calmLv: 0, trophies: 0,
+        campaignComplete: false, campaignProgress: 0,
+        endlessBest: 0, lang: "zh",
+    };
+    try {
+        const raw = localStorage.getItem(SAVE_KEY);
+        if (!raw) return empty;
+        const p = JSON.parse(raw);
+        let prog = 0;
+        if (typeof p.campaignProgress === "number") {
+            prog = Math.max(0, Math.min(TOTAL_LEVELS, p.campaignProgress | 0));
+        } else if (p.campaignComplete) {
+            prog = TOTAL_LEVELS;
+        }
+        return {
+            best: Math.max(0, p.best | 0),
+            coinsBank: Math.max(0, p.coinsBank | 0),
+            tipLv: Math.min(3, Math.max(0, p.tipLv | 0)),
+            calmLv: Math.min(3, Math.max(0, p.calmLv | 0)),
+            trophies: Math.max(0, p.trophies | 0),
+            campaignComplete: Boolean(p.campaignComplete) || prog >= TOTAL_LEVELS,
+            campaignProgress: prog,
+            endlessBest: Math.max(0, p.endlessBest | 0),
+            lang: p.lang === "en" ? "en" : "zh",
+        };
+    } catch { return empty; }
+}
+function persist(s) {
+    try { localStorage.setItem(SAVE_KEY, JSON.stringify(s)); } catch (e) {}
+}
+
+function freshBuild() {
+    return { cocoa: 0, items: [], wrapped: false, side: "none", wrapT: 0 };
+}
+function makeOrder(day) {
+    const pool = ITEMS.map((i) => i.id);
+    const count = 1 + Math.min(3, Math.floor(Math.random() * (1 + Math.min(day, 5))));
+    const items = [];
+    for (let i = 0; i < count && pool.length; i++) {
+        const k = Math.floor(Math.random() * pool.length);
+        items.push(pool.splice(k, 1)[0]);
+    }
+    const cocoa = 1 + (Math.random() < 0.55 ? 1 : 0) + (day > 2 && Math.random() < 0.35 ? 1 : 0);
+    const r = Math.random();
+    const side = r < 0.5 ? "none" : r < 0.78 ? "puffs" : "shake";
+    return { cocoa, items, side };
+}
+
+function createGame() {
+    const save = loadSave();
+    return {
+        phase: "menu", mode: "campaign", paused: false, shopOpen: false,
+        day: 1, time: 80, dayLen: 80,
+        coins: save.coinsBank,
+        lives: 3, served: 0, perfect: 0, missed: 0, earned: 0, goal: 90,
+        customers: [], nextId: 1, spawnIn: 0.4,
+        build: freshBuild(), toast: "", toastT: 0, floats: [],
+        drum: 0, slices: [], shake: 0, flash: "",
+        save, pointer: null,
+        creator: false, creatorOpen: false, secretTaps: 0, secretAt: 0,
+        maxLives: 3, patienceSec: 0,
+        lang: save.lang || "zh",
+        thief: null, thiefIn: 0,
+        ticketT: -1,
+        stock: {},
+        /* UI 状态 */
+        ui: null,
+        coinInputActive: false,
+        coinInputCooldown: 0,
+        resetConfirm: false,
+    };
+}
+
+function patienceMax(g) {
+    if (g.patienceSec > 0) return g.patienceSec;
+    return 16 + g.save.calmLv * 2.2 - Math.min(4, g.day * 0.35);
+}
+function trophyCost(trophies) {
+    return 120 + trophies * 100;
+}
+function restockCost(g) {
+    return 10 + g.day * 2;
+}
+
+function spawn(g) {
+    const taken = new Set(g.customers.filter((c) => c.phase !== "out").map((c) => c.slot));
+    let slot = -1;
+    for (let i = 0; i < 3; i++) if (!taken.has(i)) { slot = i; break; }
+    if (slot < 0) return;
+    const face = Math.floor(Math.random() * 5);
+    g.customers.push({
+        id: g.nextId++,
+        order: makeOrder(g.day),
+        patience: 1,
+        face,
+        skin: SKINS[face % SKINS.length],
+        hair: HAIRS[(face * 2) % HAIRS.length],
+        shirt: SHIRTS[(face * 3 + g.day) % SHIRTS.length],
+        x: W + 80, slot, phase: "in", mad: false, outT: 0,
+    });
+}
+
+function startDay(g, day, mode = g.mode) {
+    g.phase = "play";
+    g.mode = mode;
+    g.paused = false;
+    g.shopOpen = false;
+    g.creatorOpen = false;
+    g.day = day;
+    g.dayLen = 42 + Math.min(14, day * 2);
+    g.time = g.dayLen;
+    g.coins = g.save.coinsBank;
+    g.lives = g.maxLives;
+    g.served = 0; g.perfect = 0; g.missed = 0; g.earned = 0;
+    g.goal = Math.round((40 + day * 22) / 5) * 5;
+    g.customers = [];
+    g.spawnIn = 1.2;
+    g.build = freshBuild();
+    g.toast = T(g, "toastStart");
+    g.toastT = 2.6;
+    g.floats = [];
+    g.thief = null;
+    g.thiefIn = 10 + Math.random() * 6;
+    g.nextId = 1;
+    g.ticketT = -1;
+    g.shake = 0;
+    g.stock = {};
+    ITEMS.forEach((it) => { g.stock[it.id] = STOCK_MAX; });
+}
+function say(g, text) {
+    g.toast = text;
+    g.toastT = 1.8;
+}
+
+function priceOf(order, g, patience, perfect) {
+    const base = 6 + order.items.length * 4 + order.cocoa * 3 + (order.side === "none" ? 0 : 6);
+    const fame = 1 + g.save.trophies * 0.06;
+    const tip = Math.round(patience * base * (0.45 + g.save.tipLv * 0.18));
+    return Math.round(base * fame) + tip + (perfect ? 4 : 0);
+}
+function sameItems(a, b) {
+    if (a.length !== b.length) return false;
+    const s = new Set(a);
+    return b.every((x) => s.has(x));
+}
+
+function serveTo(g, c) {
+    if (!g.build.wrapped || g.build.wrapT < 1) {
+        say(g, T(g, "needWrap")); SFX.fail(); return;
+    }
+    const o = c.order;
+    const ok = g.build.cocoa === o.cocoa &&
+        sameItems(g.build.items, o.items) &&
+        g.build.side === o.side;
+    if (ok) {
+        const perfect = c.patience > 0.62;
+        const pay = priceOf(o, g, c.patience, perfect);
+        g.coins += pay;
+        g.earned += pay;
+        g.served++;
+        if (perfect) g.perfect++;
+        g.floats.push({ x: SLOTS[c.slot], y: 150, text: `+${pay}`, life: 1, color: "#f0c84a" });
+        c.phase = "out"; c.mad = false; c.outT = 0;
+        g.build = freshBuild();
+        if (perfect) { SFX.perfect(); SFX.coin(); } else SFX.ok();
+        say(g, perfect ? T(g, "perfectMsg") : T(g, "servedMsg"));
+    } else {
+        g.lives -= 1; g.missed++; g.shake = 0.28;
+        c.phase = "out"; c.mad = true; c.outT = 0;
+        g.build = freshBuild();
+        g.floats.push({ x: SLOTS[c.slot], y: 150, text: T(g, "wrongFloat"), life: 1, color: "#e07060" });
+        SFX.bad();
+        say(g, T(g, "wrongOrder"));
+        if (g.lives <= 0) endDay(g);
+    }
+}
+function leaveMad(g, c) {
+    g.lives -= 1; g.missed++; g.shake = 0.2;
+    c.phase = "out"; c.mad = true; c.outT = 0;
+    g.floats.push({ x: c.x, y: 140, text: T(g, "leftMsg"), life: 0.9, color: "#e07060" });
+    Sound.tone(110, 0.15, "triangle", 0.05);
+    if (g.lives <= 0) endDay(g);
+}
+function endDay(g) {
+    g.phase = "day";
+    g.paused = false;
+    g.thief = null;
+    g.shake = 0;
+    const passed = g.earned >= g.goal && g.lives > 0;
+    const finalClear = passed && g.mode === "campaign" && g.day >= TOTAL_LEVELS;
+
+    if (g.mode === "campaign" && passed) {
+        g.save.campaignProgress = Math.max(g.save.campaignProgress, Math.min(TOTAL_LEVELS, g.day));
+        if (g.save.campaignProgress >= TOTAL_LEVELS) g.save.campaignComplete = true;
+    }
+    if (finalClear) {
+        if (!g.save.campaignComplete) {
+            g.ticketT = 0;
+            SFX.ticket();
+        }
+        g.save.campaignComplete = true;
+        g.save.campaignProgress = TOTAL_LEVELS;
+    }
+    if (g.mode === "endless" && passed) {
+        g.save.endlessBest = Math.max(g.save.endlessBest, g.day);
+    }
+    g.save.coinsBank = g.coins;
+    g.save.best = Math.max(g.save.best, g.earned);
+    persist(g.save);
+    if (passed) { if (!finalClear) SFX.buy(); } else SFX.fail();
+}
+function goHome(g) {
+    if (g.coinInputActive) cancelCoinInput(g);
+    g.save.coinsBank = Math.max(0, g.coins | 0);
+    g.save.best = Math.max(g.save.best, g.earned | 0);
+    persist(g.save);
+
+    g.phase = "menu";
+    g.mode = "campaign";
+    g.paused = false;
+    g.shopOpen = false;
+    g.creatorOpen = false;
+    g.resetConfirm = false;
+    g.day = 1;
+    g.time = 0;
+    g.build = freshBuild();
+    g.customers = [];
+    g.thief = null;
+    g.floats = [];
+    g.slices = [];
+    g.toast = "";
+    g.toastT = 0;
+    g.shake = 0;
+    g.ticketT = -1;
+    g.lives = g.maxLives;
+    g.coins = g.save.coinsBank;
+
+    SFX.menu();
+}
+
+function addItem(g, id) {
+    if (g.build.wrapped) { say(g, T(g, "alreadyWrapped")); SFX.fail(); return; }
+    if (g.build.items.includes(id)) {
+        g.build.items = g.build.items.filter((x) => x !== id);
+        if (g.day >= 3) g.stock[id] = Math.min(STOCK_MAX, (g.stock[id] || 0) + 1);
+        SFX.remove(); return;
+    }
+    if (g.build.items.length >= 4) { say(g, T(g, "noSpace")); SFX.fail(); return; }
+    if (g.day >= 3 && (g.stock[id] || 0) <= 0) {
+        say(g, T(g, "outOfStock")); SFX.fail(); return;
+    }
+    g.build.items.push(id);
+    if (g.day >= 3) g.stock[id] = Math.max(0, (g.stock[id] || 0) - 1);
+    SFX.add();
+}
+function sliceCocoa(g) {
+    if (g.build.wrapped) { say(g, T(g, "alreadyWrapped")); SFX.fail(); return; }
+    if (g.build.cocoa >= 4) { say(g, T(g, "cocoaFull")); SFX.fail(); return; }
+    g.build.cocoa += 1;
+    g.drum += 0.9;
+    for (let i = 0; i < 5; i++) {
+        g.slices.push({ x: 90 + Math.random() * 30, y: 250, vy: 80 + Math.random() * 80, life: 0.45 });
+    }
+    SFX.slice();
+}
+function doWrap(g) {
+    if (g.build.wrapped) return;
+    if (g.build.cocoa === 0 && g.build.items.length === 0) {
+        say(g, T(g, "crepeEmpty")); SFX.fail(); return;
+    }
+    g.build.wrapped = true;
+    g.build.wrapT = 0;
+    SFX.wrap();
+}
+function doSide(g, side) {
+    if (!g.build.wrapped) { say(g, T(g, "wrapFirst")); SFX.fail(); return; }
+    g.build.side = g.build.side === side ? "none" : side;
+    SFX.side();
+}
+function trash(g) {
+    if (g.day >= 3 && g.build.items.length) {
+        for (const id of g.build.items) {
+            g.stock[id] = Math.min(STOCK_MAX, (g.stock[id] || 0) + 1);
+        }
+    }
+    g.build = freshBuild();
+    SFX.trash();
+    say(g, T(g, "tossed"));
+}
+function restock(g) {
+    if (g.day < 3) return;
+    let allFull = true;
+    for (const it of ITEMS) if ((g.stock[it.id] || 0) < STOCK_MAX) { allFull = false; break; }
+    if (allFull) { say(g, T(g, "stockFull")); SFX.fail(); return; }
+    const cost = restockCost(g);
+    if (g.coins < cost) { say(g, T(g, "restockPoor", cost - g.coins)); SFX.fail(); return; }
+    g.coins -= cost;
+    ITEMS.forEach((it) => { g.stock[it.id] = STOCK_MAX; });
+    say(g, T(g, "restockToast"));
+    SFX.restock();
+}
+
+/* ============================= 小偷 ============================= */
+function spawnThief(g) {
+    const fromLeft = Math.random() < 0.5;
+    g.thief = {
+        x: fromLeft ? -90 : W + 90, y: 392,
+        dir: fromLeft ? 1 : -1,
+        state: "in", t: 0, amount: 0,
+    };
+    g.toast = T(g, "thiefWarn");
+    g.toastT = 2.2;
+    SFX.thiefIn();
+}
+function updateThief(g, dt) {
+    const th = g.thief;
+    if (!th) return;
+    th.t += dt;
+    const targetX = 430;
+    if (th.state === "in") {
+        th.x += th.dir * 215 * dt;
+        if ((th.dir > 0 && th.x >= targetX) || (th.dir < 0 && th.x <= targetX)) {
+            th.x = targetX; th.state = "steal"; th.t = 0;
+            Sound.tone(880, 0.05, "square", 0.04);
+        }
+    } else if (th.state === "steal") {
+        if (th.t > 1.6) {
+            const amt = Math.min(g.coins, 12 + g.day * 6);
+            th.amount = amt;
+            g.coins -= amt;
+            g.earned = Math.max(0, g.earned - amt);
+            g.floats.push({ x: th.x, y: 180, text: `-${amt}`, life: 1.3, color: "#e07060" });
+            g.floats.push({ x: th.x, y: 210, text: T(g, "robbed"), life: 1.3, color: "#e07060" });
+            g.shake = 0.24;
+            SFX.steal();
+            th.state = "out"; th.t = 0;
+        }
+    } else if (th.state === "out") {
+        th.x += -th.dir * 350 * dt;
+        if (th.x < -140 || th.x > W + 140) g.thief = null;
+    } else if (th.state === "caught") {
+        th.x += -th.dir * 240 * dt;
+        if (th.t > 0.55) g.thief = null;
+    }
+}
+function catchThief(g) {
+    const th = g.thief;
+    if (!th) return;
+    th.state = "caught"; th.t = 0;
+    const reward = 6 + g.day * 2;
+    g.coins += reward;
+    g.earned += reward;
+    g.floats.push({ x: th.x, y: 196, text: `+${reward}`, life: 1.1, color: "#7fe0a0" });
+    g.floats.push({ x: th.x, y: 166, text: T(g, "chased"), life: 1.3, color: "#f0c84a" });
+    g.shake = 0.16;
+    SFX.catch(); SFX.coin();
+}
+
+/* ============================= 主循环 ============================= */
+function step(g, dt) {
+    if (g.coinInputCooldown > 0) g.coinInputCooldown = Math.max(0, g.coinInputCooldown - dt);
+    if (g.paused || g.shopOpen || g.creatorOpen) {
+        g.shake = 0;
+        return;
+    }
+    g.drum += dt * 0.6;
+    g.shake = Math.max(0, g.shake - dt);
+    g.toastT = Math.max(0, g.toastT - dt);
+    for (const s of g.slices) { s.y += s.vy * dt; s.life -= dt; }
+    g.slices = g.slices.filter((s) => s.life > 0 && s.y < 420);
+    for (const f of g.floats) { f.y -= 28 * dt; f.life -= dt; }
+    g.floats = g.floats.filter((f) => f.life > 0);
+    if (g.build.wrapped && g.build.wrapT < 1) g.build.wrapT = Math.min(1, g.build.wrapT + dt * 2.4);
+
+    if (g.ticketT >= 0 && g.ticketT < 1) {
+        g.ticketT = Math.min(1, g.ticketT + dt * 0.5);
+    }
+
+    if (g.phase !== "play") return;
+
+    g.time -= dt;
+    if (g.time <= 0) { g.time = 0; endDay(g); return; }
+
+    if (g.day > 3) {
+        if (!g.thief) {
+            g.thiefIn -= dt;
+            if (g.thiefIn <= 0) { spawnThief(g); g.thiefIn = 16 + Math.random() * 10; }
+        }
+        if (g.thief) updateThief(g, dt);
+    }
+
+    const drain = 1 / Math.max(8, patienceMax(g));
+    for (const c of g.customers) {
+        if (c.phase === "in") {
+            const tx = SLOTS[c.slot];
+            c.x += (tx - c.x) * Math.min(1, dt * 6);
+            if (Math.abs(c.x - tx) < 2) { c.x = tx; c.phase = "wait"; }
+        } else if (c.phase === "wait") {
+            c.patience -= drain * dt;
+            if (c.patience <= 0) leaveMad(g, c);
+        } else {
+            c.outT += dt;
+            c.x += (c.mad ? -1 : 1) * 220 * dt;
+        }
+    }
+    g.customers = g.customers.filter((c) => c.phase !== "out" || c.outT < 1.3);
+
+    const waiting = g.customers.filter((c) => c.phase !== "out").length;
+    if (waiting < 2) {
+        g.spawnIn -= dt;
+        if (g.spawnIn <= 0) {
+            spawn(g);
+            g.spawnIn = 2.2 + Math.random() * 1.8;
+        }
+    }
+}
+
+function hits(g) {
+    const list = [
+        { id: "drum", x: 18, y: 214, w: 168, h: 196 },
+        { id: "wrap", x: 792, y: 214, w: 150, h: 72 },
+        { id: "puffs", x: 792, y: 296, w: 72, h: 64 },
+        { id: "shake", x: 870, y: 296, w: 72, h: 64 },
+    ];
+    if (g.day >= 3) {
+        list.push({ id: "trash", x: 792, y: 370, w: 72, h: 48 });
+        list.push({ id: "restock", x: 870, y: 370, w: 72, h: 48 });
+    } else {
+        list.push({ id: "trash", x: 792, y: 370, w: 150, h: 48 });
+    }
+    ITEMS.forEach((it, i) => {
+        list.push({ id: "item:" + it.id, x: 200 + (i % 7) * 82, y: 430, w: 76, h: 92 });
+    });
+    SLOTS.forEach((x, i) => {
+        list.push({ id: "cust:" + i, x: x - 70, y: 48, w: 150, h: 160 });
+    });
+    return list;
+}
+function hitBox(x, y, bx, by, w, h) {
+    return x >= bx && x <= bx + w && y >= by && y <= by + h;
+}
+
+/* ============================= 创作者 ============================= */
+function creatorRows(g) {
+    const pat = g.patienceSec || Math.round(patienceMax(g));
+    return [
+        { key: "patience",  y: 124, label: T(g, "patienceLbl", pat) },
+        { key: "lives",     y: 154, label: T(g, "livesLbl", g.maxLives, g.maxLives) },
+        { key: "coins",     y: 184, label: T(g, "cCoins", g.coins), editable: true },
+        { key: "time",      y: 214, label: T(g, "cTime", Math.round(g.time)) },
+        { key: "trophies",  y: 244, label: T(g, "cTrophies", g.save.trophies) },
+        { key: "tipLv",     y: 274, label: T(g, "cTip", g.save.tipLv) },
+        { key: "calmLv",    y: 304, label: T(g, "cCalm", g.save.calmLv) },
+        { key: "progress",  y: 334, label: T(g, "cProgress", g.save.campaignProgress, TOTAL_LEVELS) },
+    ];
+}
+function creatorAdjust(g, key, dir) {
+    switch (key) {
+        case "patience": {
+            const cur = g.patienceSec || Math.round(patienceMax(g));
+            g.patienceSec = Math.max(6, Math.min(90, cur + dir * 2));
+            break;
+        }
+        case "lives":
+            g.maxLives = Math.max(1, Math.min(12, g.maxLives + dir));
+            g.lives = Math.min(g.lives, g.maxLives);
+            break;
+        case "coins":
+            g.coins = Math.max(0, g.coins + dir * 50);
+            g.save.coinsBank = g.coins;
+            persist(g.save);
+            break;
+        case "time":
+            g.time = Math.max(5, Math.min(300, Math.round(g.time) + dir * 10));
+            break;
+        case "trophies":
+            g.save.trophies = Math.max(0, Math.min(99, g.save.trophies + dir));
+            persist(g.save);
+            break;
+        case "tipLv":
+            g.save.tipLv = Math.max(0, Math.min(3, g.save.tipLv + dir));
+            persist(g.save);
+            break;
+        case "calmLv":
+            g.save.calmLv = Math.max(0, Math.min(3, g.save.calmLv + dir));
+            persist(g.save);
+            break;
+        case "progress":
+            g.save.campaignProgress = Math.max(0, Math.min(TOTAL_LEVELS, g.save.campaignProgress + dir));
+            g.save.campaignComplete = g.save.campaignProgress >= TOTAL_LEVELS;
+            persist(g.save);
+            break;
+    }
+    SFX.click();
+}
+
+/* ============================= 金币输入（HTML 输入框）============================= */
+function promptCoins(g) {
+    if (!g.ui) return;
+    const { canvas, coinInput } = g.ui;
+    const rect = canvas.getBoundingClientRect();
+    const sx = rect.width / W;
+    const sy = rect.height / H;
+
+    const rows = creatorRows(g);
+    const coinRow = rows.find(r => r.key === "coins");
+    if (!coinRow) return;
+    const y = coinRow.y;
+
+    coinInput.style.position = "fixed";
+    coinInput.style.left = (rect.left + 260 * sx) + "px";
+    coinInput.style.top  = (rect.top  + (y - 14) * sy) + "px";
+    coinInput.style.width = (290 * sx) + "px";
+    coinInput.style.height = (28 * sy) + "px";
+    coinInput.style.fontSize = Math.max(12, 16 * sy) + "px";
+    coinInput.value = String(g.coins);
+    coinInput.style.display = "block";
+
+    g.coinInputActive = true;
+
+    setTimeout(() => {
+        try {
+            coinInput.focus();
+            coinInput.select();
+        } catch (e) {}
+    }, 30);
+}
+function commitCoinInput(g) {
+    if (!g.ui || !g.coinInputActive) return;
+    const input = g.ui.coinInput;
+    g.coinInputActive = false;
+    input.style.display = "none";
+    try { input.blur(); } catch (e) {}
+
+    const n = parseInt(input.value, 10);
+    if (!isNaN(n)) {
+        g.coins = Math.max(0, Math.min(9999999, n));
+        g.save.coinsBank = g.coins;
+        persist(g.save);
+    }
+    g.coinInputCooldown = 0.2;
+    SFX.click();
+}
+function cancelCoinInput(g) {
+    if (!g.ui) return;
+    g.coinInputActive = false;
+    g.ui.coinInput.style.display = "none";
+    try { g.ui.coinInput.blur(); } catch (e) {}
+    g.coinInputCooldown = 0.2;
+}
+
+/* ============================= 重置 ============================= */
+function resetAll(g) {
+    if (g.coinInputActive) cancelCoinInput(g);
+    try { localStorage.removeItem(SAVE_KEY); } catch (e) {}
+
+    const lang = g.lang;
+    g.save.best = 0;
+    g.save.coinsBank = 0;
+    g.save.tipLv = 0;
+    g.save.calmLv = 0;
+    g.save.trophies = 0;
+    g.save.campaignComplete = false;
+    g.save.campaignProgress = 0;
+    g.save.endlessBest = 0;
+    g.save.lang = lang;
+    persist(g.save);
+
+    g.coins = 0;
+    g.maxLives = 3;
+    g.lives = 3;
+    g.patienceSec = 0;
+    g.day = 1;
+    g.time = 0;
+    g.mode = "campaign";
+    g.phase = "menu";
+    g.paused = false;
+    g.shopOpen = false;
+    g.build = freshBuild();
+    g.customers = [];
+    g.floats = [];
+    g.slices = [];
+    g.thief = null;
+    g.earned = 0;
+    g.served = 0;
+    g.perfect = 0;
+    g.missed = 0;
+    g.goal = 90;
+    g.ticketT = -1;
+    g.shake = 0;
+    g.stock = {};
+    g.creatorOpen = false;
+    g.resetConfirm = false;
+
+    g.toast = T(g, "resetDone");
+    g.toastT = 2.4;
+    SFX.reset();
+}
+
+/* ============================= 输入 ============================= */
+function onPointer(g, x, y) {
+    Sound.resume();
+
+    /* 金币输入框开着：点击画布区域就提交并吞掉本次点击 */
+    if (g.coinInputActive) {
+        commitCoinInput(g);
+        return;
+    }
+    if (g.coinInputCooldown > 0) return;
+
+    /* 语言切换 */
+    if (g.phase === "menu" && !g.shopOpen && !g.creatorOpen && hitBox(x, y, 850, 44, 96, 36)) {
+        g.lang = g.lang === "zh" ? "en" : "zh";
+        g.save.lang = g.lang;
+        persist(g.save);
+        SFX.click();
+        return;
+    }
+
+    /* 重置确认面板（在创作者之上，最高优先级） */
+    if (g.resetConfirm) {
+        if (hitBox(x, y, 300, 310, 160, 50)) {
+            resetAll(g);
+        } else if (hitBox(x, y, 500, 310, 160, 50)) {
+            g.resetConfirm = false;
+            SFX.click();
+        }
+        return;
+    }
+
+    /* 创作者模式 */
+    if (g.creatorOpen) {
+        for (const row of creatorRows(g)) {
+            if (row.editable && hitBox(x, y, 260, row.y - 14, 290, 28)) {
+                promptCoins(g);
+                return;
+            }
+            if (hitBox(x, y, 556, row.y - 14, 38, 28)) { creatorAdjust(g, row.key, -1); return; }
+            if (hitBox(x, y, 658, row.y - 14, 38, 28)) { creatorAdjust(g, row.key, +1); return; }
+        }
+        if (hitBox(x, y, 270, 370, 130, 34)) {
+            g.coins += 100;
+            g.save.coinsBank = g.coins;
+            persist(g.save);
+            SFX.coin();
+        } else if (hitBox(x, y, 410, 370, 130, 34)) {
+            g.time = Math.min(g.dayLen, g.time + 30);
+            SFX.click();
+        } else if (hitBox(x, y, 550, 370, 130, 34)) {
+            g.creatorOpen = false;
+            SFX.click();
+        } else if (hitBox(x, y, 330, 420, 300, 34)) {
+            g.resetConfirm = true;
+            SFX.click();
+        }
+        return;
+    }
+
+    /* 暂停 */
+    if (g.paused) {
+        if (hitBox(x, y, 330, 240, 300, 60)) {
+            g.paused = false;
+            say(g, T(g, "resumeMsg"));
+            SFX.click();
+        } else if (hitBox(x, y, 330, 316, 300, 60)) {
+            goHome(g);
+        }
+        return;
+    }
+
+    /* 商店 */
+    if (g.shopOpen) {
+        if (hitBox(x, y, 200, 348, 250, 62)) {
+            const cost = trophyCost(g.save.trophies);
+            if (g.coins >= cost) {
+                g.coins -= cost;
+                g.save.trophies += 1;
+                g.save.coinsBank = g.coins;
+                persist(g.save);
+                say(g, T(g, "shopBought"));
+                SFX.buy();
+            } else {
+                say(g, T(g, "shopPoor", cost - g.coins));
+                SFX.fail();
+            }
+        } else if (hitBox(x, y, 510, 348, 250, 62) || !hitBox(x, y, 150, 50, 660, 440)) {
+            g.shopOpen = false;
+            SFX.click();
+        }
+        return;
+    }
+
+    /* 秘密入口 */
+    if (!g.creator && g.phase === "menu" && hitBox(x, y, 300, 104, 360, 74)) {
+        const now = performance.now();
+        g.secretTaps = now - g.secretAt > 1600 ? 1 : g.secretTaps + 1;
+        g.secretAt = now;
+        if (g.secretTaps >= 5) {
+            g.creator = true;
+            g.creatorOpen = true;
+            g.secretTaps = 0;
+            SFX.click();
+        }
+        return;
+    }
+    if (g.creator && hitBox(x, y, 8, H - 28, 36, 22)) {
+        g.creatorOpen = true;
+        return;
+    }
+
+    /* 菜单 */
+    if (g.phase === "menu") {
+        if (!g.save.campaignComplete && hitBox(x, y, 300, 364, 360, 64)) {
+            const stage = (g.save.campaignProgress > 0 && g.save.campaignProgress < TOTAL_LEVELS)
+                ? g.save.campaignProgress + 1 : 1;
+            SFX.menu();
+            startDay(g, Math.min(stage, TOTAL_LEVELS), "campaign");
+        } else if (g.save.campaignComplete && hitBox(x, y, 150, 364, 300, 64)) {
+            SFX.menu();
+            startDay(g, 1, "campaign");
+        } else if (g.save.campaignComplete && hitBox(x, y, 510, 364, 300, 64)) {
+            SFX.menu();
+            startDay(g, TOTAL_LEVELS + 1, "endless");
+        } else if (hitBox(x, y, 300, 438, 360, 46)) {
+            g.coins = g.save.coinsBank;
+            g.shopOpen = true;
+            SFX.click();
+        } else if (hitBox(x, y, 300, 492, 360, 38)) {
+            window.location.assign(`${window.location.pathname}?install=1`);
+        }
+        return;
+    }
+
+    /* 结算 */
+    if (g.phase === "day") {
+        if (g.ticketT >= 0 && g.ticketT < 1) {
+            g.ticketT = 1;
+            SFX.click();
+            return;
+        }
+        if (hitBox(x, y, 690, 45, 90, 34)) {
+            goHome(g);
+            return;
+        }
+        if (x > 190 && x < 460 && y > 210 && y < 282) {
+            const cost = 40 + g.save.calmLv * 30;
+            if (g.save.calmLv < 3 && g.coins >= cost) {
+                g.coins -= cost; g.save.calmLv++;
+                g.save.coinsBank = g.coins; persist(g.save); SFX.buy();
+            } else SFX.fail();
+        } else if (x > 500 && x < 770 && y > 210 && y < 282) {
+            const cost = 40 + g.save.tipLv * 30;
+            if (g.save.tipLv < 3 && g.coins >= cost) {
+                g.coins -= cost; g.save.tipLv++;
+                g.save.coinsBank = g.coins; persist(g.save); SFX.buy();
+            } else SFX.fail();
+        } else if (hitBox(x, y, 330, 326, 300, 48)) {
+            g.shopOpen = true; SFX.click();
+        } else if (hitBox(x, y, 300, 414, 360, 66)) {
+            const passed = g.earned >= g.goal && g.lives > 0;
+            SFX.menu();
+            if (passed && g.mode === "campaign" && g.day >= TOTAL_LEVELS) {
+                startDay(g, TOTAL_LEVELS + 1, "endless");
+            } else {
+                startDay(g, passed ? g.day + 1 : g.day, g.mode);
+            }
+        }
+        return;
+    }
+
+    /* 暂停按钮 */
+    if (g.phase === "play" && hitBox(x, y, 842, 0, 82, 34)) {
+        g.paused = true;
+        SFX.click();
+        return;
+    }
+
+    /* 小偷 */
+    if (g.phase === "play" && g.thief &&
+        (g.thief.state === "in" || g.thief.state === "steal") &&
+        hitBox(x, y, g.thief.x - 46, 300, 92, 156)) {
+        catchThief(g);
+        return;
+    }
+
+    const hit = hits(g).find((h) => x >= h.x && x <= h.x + h.w && y >= h.y && y <= h.y + h.h);
+    if (!hit) return;
+    if (hit.id === "drum") sliceCocoa(g);
+    else if (hit.id === "wrap") doWrap(g);
+    else if (hit.id === "puffs") doSide(g, "puffs");
+    else if (hit.id === "shake") doSide(g, "shake");
+    else if (hit.id === "trash") trash(g);
+    else if (hit.id === "restock") restock(g);
+    else if (hit.id.startsWith("item:")) addItem(g, hit.id.slice(5));
+    else if (hit.id.startsWith("cust:")) {
+        const slot = Number(hit.id.slice(5));
+        const c = g.customers.find((k) => k.slot === slot && k.phase === "wait");
+        if (c) serveTo(g, c);
+    }
+}
+
+/* ============================= 绘图工具 ============================= */
+function roundRect(ctx, x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+}
+function drawBtn(ctx, x, y, w, h, fill, title, sub) {
+    ctx.fillStyle = fill;
+    roundRect(ctx, x, y, w, h, 12);
+    ctx.fill();
+    ctx.strokeStyle = "#2a160e";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    ctx.fillStyle = "#fff8ee";
+    ctx.textAlign = "center";
+    ctx.font = "800 16px Nunito, sans-serif";
+    ctx.fillText(title, x + w / 2, y + (sub ? h / 2 - 2 : h / 2 + 6));
+    if (sub) {
+        ctx.font = "600 11px Nunito, sans-serif";
+        ctx.fillStyle = "rgba(255,248,238,0.85)";
+        ctx.fillText(sub, x + w / 2, y + h / 2 + 16);
+    }
+}
+function drawStar(ctx, x, y, r, color) {
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    for (let i = 0; i < 5; i++) {
+        const a = -Math.PI / 2 + i * Math.PI * 2 / 5;
+        const b = a + Math.PI / 5;
+        ctx.lineTo(x + Math.cos(a) * r, y + Math.sin(a) * r);
+        ctx.lineTo(x + Math.cos(b) * r * 0.45, y + Math.sin(b) * r * 0.45);
+    }
+    ctx.closePath();
+    ctx.fill();
+}
+function drawTrophy(ctx, x, baseY, s) {
+    ctx.save();
+    ctx.translate(x, baseY);
+    ctx.scale(s, s);
+    ctx.fillStyle = "#b88912";
+    roundRect(ctx, -10, -7, 20, 7, 2); ctx.fill();
+    ctx.fillStyle = "#e8b93a";
+    roundRect(ctx, -3, -15, 6, 9, 2); ctx.fill();
+    const gd = ctx.createLinearGradient(-11, -28, 11, -15);
+    gd.addColorStop(0, "#fff0a8");
+    gd.addColorStop(0.5, "#f0c84a");
+    gd.addColorStop(1, "#b88912");
+    ctx.fillStyle = gd;
+    ctx.beginPath();
+    ctx.moveTo(-11, -15); ctx.lineTo(11, -15);
+    ctx.lineTo(7, -28); ctx.lineTo(-7, -28);
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle = "rgba(255,255,255,0.55)";
+    ctx.fillRect(-6, -27, 3, 10);
+    ctx.fillStyle = "#fff6d8";
+    ctx.beginPath(); ctx.arc(0, -30, 2.5, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+}
+function drawTrophyShelf(ctx, g) {
+    const n = Math.min(8, g.save.trophies);
+    ctx.fillStyle = "rgba(40,24,14,0.32)";
+    roundRect(ctx, 776, 46, 172, 160, 10); ctx.fill();
+    const rowsY = [128, 190];
+    for (let r = 0; r < 2; r++) {
+        ctx.fillStyle = "#5a341c";
+        roundRect(ctx, 780, rowsY[r], 164, 10, 4); ctx.fill();
+        ctx.fillStyle = "#8a5a2b";
+        roundRect(ctx, 780, rowsY[r], 164, 4, 2); ctx.fill();
+    }
+    const gap = 40, startX = 800;
+    for (let i = 0; i < n; i++) {
+        const r = Math.floor(i / 4), c = i % 4;
+        drawTrophy(ctx, startX + c * gap, rowsY[r] - 2, 0.85);
+    }
+    if (g.save.trophies > 8) {
+        ctx.fillStyle = "#f0c84a";
+        ctx.font = "800 12px Nunito, sans-serif";
+        ctx.textAlign = "right";
+        ctx.fillText(`+${g.save.trophies - 8}`, 942, 208);
+    }
+}
+
+function drawItemIcon(ctx, id, x, y, s, noShadow) {
+    ctx.save();
+    ctx.translate(x, y);
+
+    if (!noShadow) {
+        ctx.fillStyle = "rgba(0,0,0,0.16)";
+        ctx.beginPath();
+        ctx.ellipse(0, s * 0.42, s * 0.48, s * 0.12, 0, 0, Math.PI * 2);
+        ctx.fill();
+    }
+
+    if (id === "caramel") {
+        const g1 = ctx.createLinearGradient(0, -s * 0.4, 0, s * 0.4);
+        g1.addColorStop(0, "#f2a94a");
+        g1.addColorStop(0.5, "#d97f24");
+        g1.addColorStop(1, "#a85a12");
+        ctx.fillStyle = g1;
+        roundRect(ctx, -s * 0.55, -s * 0.35, s * 1.1, s * 0.7, s * 0.18);
+        ctx.fill();
+        ctx.strokeStyle = "rgba(120,60,10,0.6)";
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        ctx.fillStyle = "rgba(255,255,255,0.45)";
+        roundRect(ctx, -s * 0.4, -s * 0.26, s * 0.4, s * 0.14, s * 0.07);
+        ctx.fill();
+    } else if (id === "marsh") {
+        const g1 = ctx.createLinearGradient(-s * 0.4, -s * 0.4, s * 0.4, s * 0.4);
+        g1.addColorStop(0, "#ffffff");
+        g1.addColorStop(0.6, "#f2ece0");
+        g1.addColorStop(1, "#d9cfc2");
+        ctx.fillStyle = g1;
+        roundRect(ctx, -s * 0.45, -s * 0.45, s * 0.9, s * 0.9, s * 0.18);
+        ctx.fill();
+        ctx.strokeStyle = "rgba(180,168,150,0.8)";
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        ctx.fillStyle = "rgba(255,255,255,0.8)";
+        roundRect(ctx, -s * 0.32, -s * 0.34, s * 0.3, s * 0.2, s * 0.08);
+        ctx.fill();
+    } else if (id === "nut") {
+        const g1 = ctx.createRadialGradient(-s * 0.15, -s * 0.15, s * 0.05, 0, 0, s * 0.55);
+        g1.addColorStop(0, "#e0a85a");
+        g1.addColorStop(1, "#7a4e16");
+        ctx.fillStyle = g1;
+        ctx.beginPath();
+        ctx.ellipse(0, 0, s * 0.42, s * 0.55, 0.35, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = "rgba(80,48,12,0.8)";
+        ctx.lineWidth = 1;
+        ctx.stroke();
+    } else if (id === "berry") {
+        const g1 = ctx.createRadialGradient(-s * 0.15, -s * 0.15, s * 0.05, 0, s * 0.05, s * 0.5);
+        g1.addColorStop(0, "#e06580");
+        g1.addColorStop(0.7, "#c23b55");
+        g1.addColorStop(1, "#7d1830");
+        ctx.fillStyle = g1;
+        ctx.beginPath();
+        ctx.arc(0, s * 0.05, s * 0.42, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = "rgba(255,255,255,0.55)";
+        ctx.beginPath();
+        ctx.ellipse(-s * 0.14, -s * 0.1, s * 0.12, s * 0.08, -0.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = "#3a7a3e";
+        ctx.beginPath();
+        ctx.ellipse(s * 0.08, -s * 0.42, s * 0.14, s * 0.07, -0.5, 0, Math.PI * 2);
+        ctx.fill();
+    } else if (id === "cream") {
+        const g1 = ctx.createRadialGradient(-s * 0.1, -s * 0.15, s * 0.05, 0, 0, s * 0.5);
+        g1.addColorStop(0, "#fbf4dd");
+        g1.addColorStop(0.7, "#ece0bd");
+        g1.addColorStop(1, "#c9b98d");
+        ctx.fillStyle = g1;
+        ctx.beginPath();
+        ctx.arc(-s * 0.22, s * 0.1, s * 0.3, 0, Math.PI * 2);
+        ctx.arc(s * 0.22, s * 0.1, s * 0.3, 0, Math.PI * 2);
+        ctx.arc(0, -s * 0.12, s * 0.32, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = "rgba(150,130,90,0.55)";
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        ctx.fillStyle = "rgba(255,255,255,0.5)";
+        ctx.beginPath();
+        ctx.ellipse(-s * 0.08, -s * 0.2, s * 0.08, s * 0.05, -0.4, 0, Math.PI * 2);
+        ctx.fill();
+    } else if (id === "sprinkle") {
+        const cols = ["#e23b3b", "#f0c84a", "#3aa0d8", "#3cba6e", "#b355d8"];
+        for (let i = 0; i < 7; i++) {
+            const a = (i / 7) * Math.PI * 2 + 0.3;
+            const rr = s * 0.22 + (i % 2) * s * 0.1;
+            ctx.save();
+            ctx.translate(Math.cos(a) * rr, Math.sin(a) * rr);
+            ctx.rotate(a);
+            ctx.fillStyle = cols[i % cols.length];
+            roundRect(ctx, -s * 0.09, -s * 0.025, s * 0.18, s * 0.05, s * 0.025);
+            ctx.fill();
+            ctx.restore();
+        }
+    } else {
+        const g1 = ctx.createRadialGradient(-s * 0.1, -s * 0.1, s * 0.05, 0, 0, s * 0.5);
+        g1.addColorStop(0, "#ffe98a");
+        g1.addColorStop(0.6, "#f0c84a");
+        g1.addColorStop(1, "#b88912");
+        ctx.fillStyle = g1;
+        ctx.beginPath();
+        for (let i = 0; i < 5; i++) {
+            const a = -Math.PI / 2 + (i * Math.PI * 2) / 5;
+            const b = a + Math.PI / 5;
+            ctx.lineTo(Math.cos(a) * s * 0.52, Math.sin(a) * s * 0.52);
+            ctx.lineTo(Math.cos(b) * s * 0.22, Math.sin(b) * s * 0.22);
+        }
+        ctx.closePath();
+        ctx.fill();
+        ctx.strokeStyle = "rgba(150,110,20,0.6)";
+        ctx.lineWidth = 1;
+        ctx.stroke();
+    }
+    ctx.restore();
+}
+
+const PILE_SPOTS = [
+    [0.18, 0.28], [0.50, 0.22], [0.82, 0.30],
+    [0.22, 0.74], [0.52, 0.78], [0.80, 0.70],
+];
+function drawItemPile(ctx, id, x, y, w, h, count) {
+    ctx.save();
+    roundRect(ctx, x, y, w, h, 6);
+    ctx.clip();
+
+    const bg = ctx.createLinearGradient(0, y, 0, y + h);
+    bg.addColorStop(0, "#3a2010");
+    bg.addColorStop(1, "#2a1608");
+    ctx.fillStyle = bg;
+    ctx.fillRect(x, y, w, h);
+
+    ctx.fillStyle = "rgba(0,0,0,0.22)";
+    ctx.fillRect(x, y, w, 4);
+    ctx.fillStyle = "rgba(255,255,255,0.06)";
+    ctx.fillRect(x, y + h - 3, w, 3);
+
+    const size = Math.min(w / 3, h / 2) * 1.0;
+    for (let i = 0; i < PILE_SPOTS.length; i++) {
+        const p = PILE_SPOTS[i];
+        const cx = x + w * p[0];
+        const cy = y + h * p[1];
+        if (i < count) {
+            drawItemIcon(ctx, id, cx, cy, size, true);
+        } else {
+            ctx.fillStyle = "rgba(255,255,255,0.05)";
+            ctx.beginPath();
+            ctx.arc(cx, cy, size * 0.26, 0, Math.PI * 2);
+            ctx.fill();
+        }
+    }
+    ctx.restore();
+}
+
+function drawPerson(ctx, c) {
+    const x = c.x, y = 118;
+    ctx.save();
+    ctx.translate(x, y);
+    if (c.mad) ctx.rotate(Math.sin(c.outT * 24) * 0.08);
+    ctx.fillStyle = c.shirt;
+    roundRect(ctx, -28, 18, 56, 52, 10); ctx.fill();
+    ctx.fillStyle = c.skin;
+    ctx.beginPath(); ctx.arc(0, 0, 22, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = c.hair;
+    ctx.beginPath(); ctx.arc(0, -4, 22, Math.PI, 0); ctx.fill();
+    if (c.face % 2 === 0) ctx.fillRect(-20, -8, 40, 8);
+    ctx.fillStyle = "#2b2118";
+    const blink = Math.sin(c.id + performance.now() / 400) > 0.92;
+    if (c.mad) {
+        ctx.strokeStyle = "#2b2118"; ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(-10, -2); ctx.lineTo(-4, 2);
+        ctx.moveTo(-4, -2); ctx.lineTo(-10, 2);
+        ctx.moveTo(4, -2); ctx.lineTo(10, 2);
+        ctx.moveTo(10, -2); ctx.lineTo(4, 2);
+        ctx.stroke();
+    } else if (!blink) {
+        ctx.beginPath();
+        ctx.arc(-7, 1, 2.2, 0, Math.PI * 2);
+        ctx.arc(7, 1, 2.2, 0, Math.PI * 2);
+        ctx.fill();
+    } else {
+        ctx.fillRect(-10, 1, 6, 2);
+        ctx.fillRect(4, 1, 6, 2);
+    }
+    ctx.strokeStyle = "#8a4b3a"; ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    if (c.mad) ctx.arc(0, 12, 6, Math.PI, 0);
+    else ctx.arc(0, 8, 6, 0.15 * Math.PI, 0.85 * Math.PI);
+    ctx.stroke();
+    ctx.restore();
+}
+
+function drawOrderBubble(ctx, g, c) {
+    const o = c.order;
+    const chips = [{ label: T(g, "cocoaChip", o.cocoa), kind: "cocoa" }];
+    for (const id of o.items) {
+        const it = ITEMS.find((i) => i.id === id);
+        chips.push({ label: itemName(g, it), id, kind: "item" });
+    }
+    if (o.side === "puffs") chips.push({ label: T(g, "sidePuffs"), kind: "side" });
+    if (o.side === "shake") chips.push({ label: T(g, "sideShake"), kind: "side" });
+
+    const cols = Math.min(3, chips.length);
+    const rows = Math.ceil(chips.length / cols);
+    const cw = g.lang === "en" ? 92 : 78;
+    const ch = 30, gap = 4;
+    const bw = cols * cw + (cols - 1) * gap + 16;
+    const bh = rows * ch + (rows - 1) * gap + 14;
+    const x = Math.max(8, Math.min(W - bw - 8, c.x - bw / 2));
+    const y = 38;
+    ctx.fillStyle = "#fffaf1";
+    ctx.strokeStyle = "#2a160e";
+    ctx.lineWidth = 3;
+    roundRect(ctx, x, y, bw, bh, 10);
+    ctx.fill(); ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(c.x - 7, y + bh);
+    ctx.lineTo(c.x, y + bh + 10);
+    ctx.lineTo(c.x + 7, y + bh);
+    ctx.fillStyle = "#fffaf1";
+    ctx.fill();
+    chips.forEach((chip, i) => {
+        const col = i % cols;
+        const row = Math.floor(i / cols);
+        const cx = x + 8 + col * (cw + gap);
+        const cy = y + 7 + row * (ch + gap);
+        ctx.fillStyle = chip.kind === "cocoa" ? "#5a341c" : chip.kind === "side" ? "#e8a317" : "#f4e7d2";
+        roundRect(ctx, cx, cy, cw, ch, 6);
+        ctx.fill();
+        ctx.strokeStyle = "#2a160e"; ctx.lineWidth = 1.5;
+        ctx.stroke();
+        if (chip.id) drawItemIcon(ctx, chip.id, cx + 14, cy + ch / 2, 12, true);
+        ctx.fillStyle = chip.kind === "cocoa" ? "#fff6e4" : "#2a160e";
+        ctx.font = "800 13px Nunito, sans-serif";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillText(chip.label, cx + (chip.id ? 26 : 8), cy + ch / 2 + 1);
+        ctx.textBaseline = "alphabetic";
+    });
+    ctx.fillStyle = "rgba(0,0,0,0.35)";
+    roundRect(ctx, c.x - 32, 176, 64, 8, 4); ctx.fill();
+    const col = c.patience > 0.5 ? "#3cba6e" : c.patience > 0.25 ? "#e8a317" : "#d0493b";
+    ctx.fillStyle = col;
+    roundRect(ctx, c.x - 32, 176, Math.max(3, 64 * c.patience), 8, 4); ctx.fill();
+}
+
+function drawThief(ctx, g) {
+    const th = g.thief;
+    if (!th) return;
+    const bob = Math.sin(th.t * 12) * 3;
+    ctx.save();
+    ctx.translate(th.x, th.y);
+    if (th.state === "caught") ctx.rotate(Math.sin(th.t * 30) * 0.16);
+    ctx.fillStyle = "rgba(0,0,0,0.28)";
+    ctx.beginPath(); ctx.ellipse(0, 76, 30, 8, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#2b2118";
+    ctx.fillRect(-16, 42 + bob, 12, 30);
+    ctx.fillRect(6, 42 - bob, 12, 30);
+    ctx.fillStyle = "#3a3f4a";
+    roundRect(ctx, -26, -4 + bob, 52, 52, 10); ctx.fill();
+    ctx.fillStyle = "#8a6236";
+    ctx.beginPath(); ctx.arc(30, 18 + bob, 14, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#f0c84a";
+    ctx.beginPath(); ctx.arc(30, 12 + bob, 4, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#e0b090";
+    ctx.beginPath(); ctx.arc(0, -26 + bob, 20, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#1a1a20";
+    roundRect(ctx, -20, -37 + bob, 40, 17, 4); ctx.fill();
+    ctx.fillStyle = "#f0c84a";
+    ctx.beginPath();
+    ctx.arc(-7, -28 + bob, 3, 0, Math.PI * 2);
+    ctx.arc(7, -28 + bob, 3, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = "#20242c";
+    roundRect(ctx, -22, -52 + bob, 44, 10, 4); ctx.fill();
+    roundRect(ctx, -14, -66 + bob, 28, 18, 4); ctx.fill();
+    ctx.restore();
+
+    if (th.state === "steal") {
+        const p = 1 - th.t / 1.6;
+        ctx.save();
+        ctx.translate(th.x, th.y - 88);
+        ctx.fillStyle = "#e23b3b";
+        ctx.beginPath(); ctx.arc(0, 0, 15, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = "#fff6e4";
+        ctx.font = "800 20px Nunito, sans-serif";
+        ctx.textAlign = "center";
+        ctx.fillText("!", 0, 7);
+        ctx.strokeStyle = "#f0c84a";
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.arc(0, 0, 19, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * p);
+        ctx.stroke();
+        ctx.restore();
+    }
+}
+
+/* ============================= 场景 ============================= */
+function drawScene(ctx, g) {
+    ctx.clearRect(0, 0, W, H);
+
+    const wall = ctx.createLinearGradient(0, 0, 0, 220);
+    wall.addColorStop(0, "#6e6258");
+    wall.addColorStop(1, "#8d8074");
+    ctx.fillStyle = wall;
+    ctx.fillRect(0, 0, W, 210);
+
+    ctx.strokeStyle = "rgba(60,48,40,0.35)";
+    ctx.lineWidth = 2;
+    for (let row = 0; row < 4; row++) {
+        for (let col = 0; col < 12; col++) {
+            const ox = (row % 2) * 40;
+            ctx.strokeRect(col * 88 - ox, 36 + row * 42, 86, 40);
+        }
+    }
+
+    const wood = ctx.createLinearGradient(0, 200, 0, H);
+    wood.addColorStop(0, "#a56b3c");
+    wood.addColorStop(0.08, "#6b3e22");
+    wood.addColorStop(1, "#4a2a16");
+    ctx.fillStyle = wood;
+    ctx.fillRect(0, 200, W, H - 200);
+    ctx.fillStyle = "#c9894e";
+    ctx.fillRect(0, 200, W, 16);
+    ctx.fillStyle = "#3b2416";
+    ctx.fillRect(0, 214, W, 4);
+
+    SLOTS.forEach((sx) => {
+        ctx.fillStyle = "rgba(255,244,220,0.18)";
+        roundRect(ctx, sx - 78, 48, 156, 140, 10);
+        ctx.fill();
+        ctx.strokeStyle = "#3b2416";
+        ctx.lineWidth = 3;
+        ctx.stroke();
+    });
+
+    drawTrophyShelf(ctx, g);
+
+    for (const c of g.customers) {
+        drawPerson(ctx, c);
+        if (c.phase === "wait" || c.phase === "in") drawOrderBubble(ctx, g, c);
+    }
+
+    drawRoaster(ctx, g);
+    drawBoard(ctx, g);
+
+    ITEMS.forEach((it, i) => {
+        const x = 200 + i * 82;
+        const y = 430;
+        const on = g.build.items.includes(it.id);
+        const stock = g.day >= 3 ? (g.stock[it.id] || 0) : STOCK_MAX;
+        const empty = g.day >= 3 && stock <= 0;
+
+        ctx.fillStyle = on ? "#fff4d2" : (empty ? "#c8b89a" : "#efe2cc");
+        ctx.strokeStyle = on ? "#e8a317" : "#3b2416";
+        ctx.lineWidth = on ? 3 : 2;
+        roundRect(ctx, x, y, 76, 92, 10);
+        ctx.fill(); ctx.stroke();
+
+        const visible = g.day >= 3
+            ? Math.ceil((stock / STOCK_MAX) * PILE_SPOTS.length)
+            : PILE_SPOTS.length;
+        drawItemPile(ctx, it.id, x + 6, y + 6, 64, 46, visible);
+
+        if (g.day >= 3) {
+            ctx.fillStyle = stock > 2 ? "#fff6e4" : "#ff8a70";
+            ctx.font = "800 12px Nunito, sans-serif";
+            ctx.textAlign = "right";
+            ctx.fillText(`${stock}`, x + 68, y + 18);
+        }
+
+        ctx.fillStyle = empty ? "#7a6a52" : "#3b2416";
+        ctx.font = g.lang === "en" ? "800 11px Nunito, sans-serif" : "800 15px Nunito, sans-serif";
+        ctx.textAlign = "center";
+        ctx.fillText(itemName(g, it), x + 38, y + 74);
+    });
+
+    drawBtn(ctx, 792, 214, 150, 72, "#c4522a", T(g, "btnWrap"),
+        g.build.wrapped ? T(g, "btnWrapDone") : T(g, "btnWrapSub"));
+    const pOn = g.build.side === "puffs";
+    const sOn = g.build.side === "shake";
+    drawBtn(ctx, 792, 296, 72, 64, pOn ? "#e8a317" : "#8a5a2b", T(g, "btnPuffs"), "");
+    drawBtn(ctx, 870, 296, 72, 64, sOn ? "#e07090" : "#8a5a2b", T(g, "btnShake"), "");
+
+    if (g.day >= 3) {
+        drawBtn(ctx, 792, 370, 72, 48, "#5c4636", T(g, "btnTrash"), "");
+        drawBtn(ctx, 870, 370, 72, 48, "#2f8f6b", T(g, "btnRestock"), "");
+    } else {
+        drawBtn(ctx, 792, 370, 150, 48, "#5c4636", T(g, "btnTrashLong"), "");
+    }
+
+    if (g.thief) drawThief(ctx, g);
+
+    if (g.phase !== "menu") {
+        ctx.fillStyle = "rgba(28,16,10,0.82)";
+        ctx.fillRect(0, 0, W, 34);
+        ctx.fillStyle = "#f4e4c4";
+        ctx.font = "800 16px Nunito, sans-serif";
+        ctx.textAlign = "left";
+        const m = Math.floor(g.time / 60);
+        const s = Math.floor(g.time % 60);
+        ctx.fillText(g.mode === "campaign"
+            ? T(g, "hudCampaign", g.day, TOTAL_LEVELS)
+            : T(g, "hudEndless", g.day - TOTAL_LEVELS), 16, 23);
+        ctx.fillStyle = g.time < 15 ? "#ffb4a8" : "#f4e4c4";
+        ctx.fillText(`${m}:${s.toString().padStart(2, "0")}`, 178, 23);
+        ctx.fillStyle = "#f0c84a";
+        ctx.fillText(T(g, "hudCoins", g.coins), 258, 23);
+        ctx.fillStyle = "#f4e4c4";
+        ctx.fillText(T(g, "hudGoal", g.goal), 400, 23);
+        drawBtn(ctx, 842, 3, 82, 28, "#8a5a2b", T(g, "hudPause"), "");
+        ctx.textAlign = "right";
+        ctx.fillStyle = "#e07060";
+        ctx.font = "800 16px Nunito, sans-serif";
+        ctx.fillText("♥".repeat(Math.max(0, g.lives)) + "♡".repeat(Math.max(0, g.maxLives - g.lives)), W - 10, 23);
+    }
+
+    if (g.toastT > 0) {
+        ctx.textAlign = "center";
+        ctx.font = "700 15px Nunito, sans-serif";
+        ctx.fillStyle = "rgba(28,16,10,0.8)";
+        const tw = ctx.measureText(g.toast).width;
+        roundRect(ctx, W / 2 - tw / 2 - 16, 188, tw + 32, 28, 8);
+        ctx.fill();
+        ctx.fillStyle = "#fff6e4";
+        ctx.fillText(g.toast, W / 2, 207);
+    }
+
+    for (const f of g.floats) {
+        ctx.globalAlpha = Math.max(0, f.life);
+        ctx.fillStyle = f.color;
+        ctx.font = "800 20px Nunito, sans-serif";
+        ctx.textAlign = "center";
+        ctx.fillText(f.text, f.x, f.y);
+        ctx.globalAlpha = 1;
+    }
+
+    if (g.phase === "menu") drawMenu(ctx, g);
+    if (g.phase === "day") drawDay(ctx, g);
+    if (g.shopOpen) drawShop(ctx, g);
+    if (g.paused) drawPause(ctx, g);
+    if (g.creator && !g.creatorOpen) {
+        ctx.fillStyle = "rgba(240,200,74,0.9)";
+        ctx.beginPath(); ctx.arc(18, H - 16, 5, 0, Math.PI * 2); ctx.fill();
+    }
+    if (g.creatorOpen) drawCreator(ctx, g);
+}
+
+function drawRoaster(ctx, g) {
+    const x = 28, y = 228;
+    ctx.fillStyle = "#2a160e";
+    roundRect(ctx, x, y, 148, 176, 12); ctx.fill();
+    ctx.strokeStyle = "#1a0e09"; ctx.lineWidth = 3; ctx.stroke();
+    const grd = ctx.createLinearGradient(0, y + 120, 0, y + 176);
+    grd.addColorStop(0, "rgba(255,120,40,0)");
+    grd.addColorStop(1, "rgba(255,90,20,0.55)");
+    ctx.fillStyle = grd;
+    ctx.fillRect(x + 8, y + 110, 132, 60);
+    ctx.strokeStyle = "#d7d0c6"; ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.moveTo(x + 74, y + 8); ctx.lineTo(x + 74, y + 168); ctx.stroke();
+    ctx.save();
+    ctx.translate(x + 74, y + 86);
+    const lumps = 7;
+    for (let i = 0; i < lumps; i++) {
+        const a = g.drum + i * 0.55;
+        const yy = -62 + i * 18;
+        ctx.fillStyle = i % 2 ? "#4a2a16" : "#6b3a22";
+        ctx.beginPath();
+        ctx.ellipse(Math.sin(a) * 6, yy, 38 - i * 2, 12, Math.sin(a) * 0.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = "rgba(255,210,140,0.25)";
+        ctx.beginPath();
+        ctx.ellipse(Math.sin(a) * 6 - 8, yy - 2, 10, 4, 0, 0, Math.PI * 2);
+        ctx.fill();
+    }
+    ctx.restore();
+    ctx.fillStyle = "#f4e4c4";
+    ctx.font = "700 13px Nunito, sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText(T(g, "shaveHint"), x + 74, y + 168);
+    ctx.fillStyle = "#5a341c";
+    for (const s of g.slices) {
+        ctx.globalAlpha = Math.max(0, s.life * 2);
+        ctx.fillRect(s.x, s.y, 10, 6);
+        ctx.globalAlpha = 1;
+    }
+}
+
+function drawBoard(ctx, g) {
+    const x = 210, y = 232;
+    ctx.fillStyle = "#efe6d6";
+    roundRect(ctx, x, y, 560, 180, 14); ctx.fill();
+    ctx.strokeStyle = "#3b2416"; ctx.lineWidth = 2; ctx.stroke();
+    ctx.fillStyle = "#8a6236";
+    ctx.font = "700 13px Nunito, sans-serif";
+    ctx.textAlign = "left";
+    ctx.fillText(T(g, "boardLabel"), x + 14, y + 20);
+
+    const b = g.build;
+    const cx = x + 250, cy = y + 100;
+    if (!b.wrapped) {
+        ctx.fillStyle = "#e2b56a";
+        ctx.beginPath(); ctx.ellipse(cx, cy, 150, 62, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = "#c99545";
+        ctx.beginPath(); ctx.ellipse(cx, cy, 150, 62, 0, 0, Math.PI); ctx.fill();
+        for (let i = 0; i < b.cocoa; i++) {
+            ctx.fillStyle = i % 2 ? "#4a2a16" : "#6a3d22";
+            roundRect(ctx, cx - 70 + i * 28, cy - 18, 36, 22, 4); ctx.fill();
+        }
+        b.items.forEach((id, i) => {
+            const ang = -0.8 + i * 0.45;
+            drawItemIcon(ctx, id, cx + Math.cos(ang) * 70, cy + Math.sin(ang) * 28, 16);
+        });
+        if (b.cocoa === 0 && b.items.length === 0) {
+            ctx.fillStyle = "#8a6236";
+            ctx.font = "700 16px Nunito, sans-serif";
+            ctx.textAlign = "center";
+            ctx.fillText(T(g, "boardEmpty"), cx, cy + 6);
+        }
+    } else {
+        const t = b.wrapT, flat = 1 - t;
+        ctx.fillStyle = "#6b3a22";
+        ctx.beginPath();
+        ctx.ellipse(cx, cy, 40 + flat * 110, 28 + flat * 34, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = "#e2b56a";
+        ctx.beginPath();
+        ctx.ellipse(cx - (1 - flat) * 8, cy, 28 + flat * 90, 18 + flat * 20, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = "rgba(255,230,180,0.7)"; ctx.lineWidth = 2;
+        for (let i = 0; i < 4; i++) {
+            ctx.beginPath();
+            ctx.ellipse(cx, cy, 10 + i * 8 * t, 8 + i * 5 * t, 0, 0, Math.PI * 1.4);
+            ctx.stroke();
+        }
+        if (t > 0.8) {
+            ctx.fillStyle = "#f4e4c4";
+            ctx.font = "800 16px Nunito, sans-serif";
+            ctx.textAlign = "center";
+            ctx.fillText(T(g, "rollName"), cx, cy - 48);
+        }
+        if (b.side === "puffs") {
+            ctx.fillStyle = "#e8a317";
+            roundRect(ctx, cx + 90, cy - 20, 54, 40, 6); ctx.fill();
+            ctx.fillStyle = "#3b2416";
+            ctx.font = "700 13px Nunito, sans-serif";
+            ctx.textAlign = "center";
+            ctx.fillText(T(g, "sidePuffs"), cx + 117, cy + 4);
+        } else if (b.side === "shake") {
+            ctx.fillStyle = "#f7d5e4";
+            roundRect(ctx, cx + 100, cy - 10, 28, 40, 6); ctx.fill();
+            ctx.fillStyle = "#e07090";
+            ctx.beginPath(); ctx.arc(cx + 114, cy - 10, 16, Math.PI, 0); ctx.fill();
+        }
+    }
+    ctx.fillStyle = "#6b3e22";
+    ctx.font = "700 14px Nunito, sans-serif";
+    ctx.textAlign = "left";
+    ctx.fillText(T(g, "cocoaN", b.cocoa), x + 16, y + 164);
+}
+
+function drawCreator(ctx, g) {
+    ctx.fillStyle = "rgba(16,10,6,0.78)";
+    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = "#2a1a12";
+    ctx.strokeStyle = "#e8a317";
+    ctx.lineWidth = 3;
+    roundRect(ctx, 240, 50, 480, 440, 16);
+    ctx.fill(); ctx.stroke();
+
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#f0c84a";
+    ctx.font = g.lang === "en" ? "800 22px Nunito, sans-serif" : "800 24px Nunito, sans-serif";
+    ctx.fillText(T(g, "creatorTitle"), W / 2, 82);
+    ctx.fillStyle = "#d9c4a4";
+    ctx.font = "600 12px Nunito, sans-serif";
+    ctx.fillText(T(g, "creatorHint"), W / 2, 102);
+
+    const rows = creatorRows(g);
+    for (const row of rows) {
+        ctx.fillStyle = "#3a2718";
+        roundRect(ctx, 260, row.y - 14, 400, 28, 8);
+        ctx.fill();
+
+        ctx.fillStyle = "#f4e4c4";
+        ctx.font = g.lang === "en" ? "700 12px Nunito, sans-serif" : "700 14px Nunito, sans-serif";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillText(row.label, 272, row.y + 1);
+        ctx.textBaseline = "alphabetic";
+
+        if (row.editable) {
+            ctx.fillStyle = "#f0c84a";
+            ctx.font = "800 14px Nunito, sans-serif";
+            ctx.textAlign = "right";
+            ctx.fillText("✎", 548, row.y + 5);
+        }
+
+        drawBtn(ctx, 556, row.y - 14, 38, 28, "#8a3a2a", "−", "");
+        drawBtn(ctx, 658, row.y - 14, 38, 28, "#2f8f6b", "+", "");
+    }
+
+    drawBtn(ctx, 270, 370, 130, 34, "#2f8f6b", T(g, "goldBtn"), "");
+    drawBtn(ctx, 410, 370, 130, 34, "#3d6ea8", T(g, "timeBtn"), "");
+    drawBtn(ctx, 550, 370, 130, 34, "#c4522a", T(g, "closeBtn"), "");
+    drawBtn(ctx, 330, 420, 300, 34, "#8a3a2a", T(g, "resetBtn"), "");
+
+    /* 重置确认面板 */
+    if (g.resetConfirm) {
+        ctx.fillStyle = "rgba(0,0,0,0.72)";
+        ctx.fillRect(0, 0, W, H);
+
+        ctx.fillStyle = "#2a1a12";
+        roundRect(ctx, 260, 190, 440, 200, 16);
+        ctx.fill();
+        ctx.strokeStyle = "#e8a317";
+        ctx.lineWidth = 3;
+        ctx.stroke();
+
+        ctx.textAlign = "center";
+        ctx.fillStyle = "#f4e4c4";
+        ctx.font = g.lang === "en" ? "800 18px Nunito, sans-serif" : "800 19px Nunito, sans-serif";
+        ctx.fillText(T(g, "resetConfirmTitle"), W / 2, 240);
+
+        ctx.fillStyle = "#d9c4a4";
+        ctx.font = "600 14px Nunito, sans-serif";
+        ctx.fillText(T(g, "resetConfirmSub"), W / 2, 272);
+
+        drawBtn(ctx, 300, 310, 160, 50, "#8a3a2a", T(g, "resetConfirmYes"), "");
+        drawBtn(ctx, 500, 310, 160, 50, "#5c4636", T(g, "resetConfirmNo"), "");
+    }
+}
+
+function drawMenu(ctx, g) {
+    ctx.fillStyle = "rgba(20,12,8,0.58)";
+    ctx.fillRect(0, 0, W, H);
+
+    ctx.fillStyle = "#f4e4c4";
+    ctx.textAlign = "center";
+    ctx.font = g.lang === "en"
+        ? "800 44px Nunito, sans-serif"
+        : "800 54px 'ZCOOL KuaiLe', Nunito, sans-serif";
+    ctx.fillText(T(g, "title"), W / 2, 132);
+
+    ctx.font = "700 18px Nunito, sans-serif";
+    ctx.fillStyle = "#f0c84a";
+    ctx.fillText(T(g, "subtitle"), W / 2, 170);
+
+    ctx.fillStyle = "#f4e4c4";
+    ctx.font = "600 15px Nunito, sans-serif";
+    const lines = [
+        T(g, "help1"),
+        T(g, "help2"),
+        T(g, "stats", g),
+        T(g, "progress", g.save.campaignProgress, TOTAL_LEVELS),
+    ];
+    lines.forEach((ln, i) => ctx.fillText(ln, W / 2, 216 + i * 24));
+
+    if (g.save.campaignComplete) {
+        drawBtn(ctx, 150, 364, 300, 64, "#c4522a", T(g, "btnReplay"), T(g, "btnReplaySub", TOTAL_LEVELS));
+        drawBtn(ctx, 510, 364, 300, 64, "#2f8f6b", T(g, "btnEndless"), T(g, "btnEndlessSub", g.save.endlessBest));
+    } else if (g.save.campaignProgress > 0) {
+        drawBtn(ctx, 300, 364, 360, 64, "#c4522a", T(g, "btnContinue"),
+            T(g, "btnContinueSub", g.save.campaignProgress + 1, TOTAL_LEVELS));
+    } else {
+        drawBtn(ctx, 300, 364, 360, 64, "#c4522a", T(g, "btnStart"), T(g, "btnStartSub", TOTAL_LEVELS, g.save.best));
+    }
+    drawBtn(ctx, 300, 438, 360, 46, "#8a5a2b", T(g, "btnShop"), T(g, "btnShopSub", g.save.trophies));
+    drawBtn(ctx, 300, 492, 360, 38, "#3d6ea8", T(g, "btnInstall"), T(g, "btnInstallSub"));
+
+    ctx.fillStyle = "#3d2a1c";
+    roundRect(ctx, 850, 44, 96, 36, 10); ctx.fill();
+    ctx.strokeStyle = "#e8a317"; ctx.lineWidth = 2; ctx.stroke();
+    ctx.fillStyle = "#f0c84a";
+    ctx.font = "800 15px Nunito, sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText(T(g, "langBtn"), 898, 68);
+}
+
+function drawTicketAnim(ctx, g) {
+    const t = Math.min(1, g.ticketT);
+    const fadeIn = Math.min(1, t * 2.5);
+    ctx.fillStyle = `rgba(16,10,6,${0.85 * fadeIn})`;
+    ctx.fillRect(0, 0, W, H);
+
+    const ease = 1 - Math.pow(1 - t, 3);
+    const scale = 0.3 + ease * 0.7;
+    const rot = (1 - ease) * -0.5;
+
+    const glow = ctx.createRadialGradient(W / 2, H / 2 - 20, 10, W / 2, H / 2 - 20, 340);
+    glow.addColorStop(0, `rgba(255,220,120,${0.5 * t})`);
+    glow.addColorStop(1, "rgba(255,220,120,0)");
+    ctx.fillStyle = glow;
+    ctx.fillRect(0, 0, W, H);
+
+    ctx.save();
+    ctx.translate(W / 2, H / 2 - 20);
+    ctx.rotate(rot);
+    ctx.scale(scale, scale);
+
+    ctx.shadowColor = "rgba(0,0,0,0.5)";
+    ctx.shadowBlur = 24;
+    const gg = ctx.createLinearGradient(-170, -90, 170, 90);
+    gg.addColorStop(0, "#ffe98a");
+    gg.addColorStop(0.5, "#f0c84a");
+    gg.addColorStop(1, "#d9a520");
+    ctx.fillStyle = gg;
+    roundRect(ctx, -180, -100, 360, 200, 20); ctx.fill();
+    ctx.shadowBlur = 0;
+
+    ctx.strokeStyle = "#a87a10"; ctx.lineWidth = 4;
+    roundRect(ctx, -168, -88, 336, 176, 14); ctx.stroke();
+    ctx.strokeStyle = "rgba(255,255,255,0.6)"; ctx.lineWidth = 2;
+    roundRect(ctx, -158, -78, 316, 156, 10); ctx.stroke();
+
+    ctx.fillStyle = "#7a4a1a";
+    ctx.font = "800 26px 'ZCOOL KuaiLe', Nunito, sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("GOLDEN TICKET", 0, -46);
+
+    ctx.fillStyle = "#6b3a22";
+    ctx.beginPath(); ctx.ellipse(0, 8, 48, 27, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#e2b56a";
+    ctx.beginPath(); ctx.ellipse(-6, 8, 36, 19, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = "rgba(255,230,180,0.8)"; ctx.lineWidth = 2;
+    for (let i = 0; i < 3; i++) {
+        ctx.beginPath();
+        ctx.ellipse(-6, 8, 10 + i * 8, 6 + i * 5, 0, 0, Math.PI * 1.4);
+        ctx.stroke();
+    }
+    for (let i = 0; i < 5; i++) {
+        const a = -Math.PI / 2 + i * Math.PI * 2 / 5;
+        drawStar(ctx, Math.cos(a) * 78, 8 + Math.sin(a) * 44, 7, "#fff6d8");
+    }
+    ctx.fillStyle = "#7a4a1a";
+    ctx.font = "800 16px Nunito, sans-serif";
+    ctx.fillText("COCOA ROLL SHOP", 0, 62);
+    ctx.font = "700 13px Nunito, sans-serif";
+    ctx.fillText("ENDLESS MODE UNLOCKED", 0, 84);
+
+    ctx.restore();
+
+    if (t > 0.4) {
+        const a = Math.min(1, (t - 0.4) / 0.3);
+        ctx.globalAlpha = a;
+        ctx.fillStyle = "#f4e4c4";
+        ctx.textAlign = "center";
+        ctx.font = g.lang === "en"
+            ? "800 32px Nunito, sans-serif"
+            : "800 36px 'ZCOOL KuaiLe', Nunito, sans-serif";
+        ctx.fillText(T(g, "ticketTitle"), W / 2, H / 2 + 146);
+        ctx.font = "700 18px Nunito, sans-serif";
+        ctx.fillStyle = "#f0c84a";
+        ctx.fillText(T(g, "ticketSub"), W / 2, H / 2 + 180);
+        if (t > 0.85) {
+            ctx.fillStyle = "rgba(244,228,196,0.7)";
+            ctx.font = "600 14px Nunito, sans-serif";
+            ctx.fillText(T(g, "ticketTap"), W / 2, H / 2 + 210);
+        }
+        ctx.globalAlpha = 1;
+    }
+}
+
+function drawDay(ctx, g) {
+    if (g.ticketT >= 0 && g.ticketT < 1) {
+        drawTicketAnim(ctx, g);
+        return;
+    }
+    ctx.fillStyle = "rgba(20,12,8,0.66)";
+    ctx.fillRect(0, 0, W, H);
+    const passed = g.earned >= g.goal && g.lives > 0;
+    const finalClear = passed && g.mode === "campaign" && g.day >= TOTAL_LEVELS;
+    ctx.fillStyle = "#2a1a12";
+    roundRect(ctx, 160, 35, 640, 470, 18); ctx.fill();
+    ctx.strokeStyle = "#e8a317"; ctx.lineWidth = 3; ctx.stroke();
+
+    drawBtn(ctx, 690, 45, 90, 34, "#5c4636", T(g, "homeBtn"), "");
+
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#f0c84a";
+    ctx.font = g.lang === "en"
+        ? "800 30px Nunito, sans-serif"
+        : "800 34px 'ZCOOL KuaiLe', Nunito, sans-serif";
+    ctx.fillText(
+        finalClear ? T(g, "dayFinal") : passed ? T(g, "dayClear") : g.lives <= 0 ? T(g, "dayAllFail") : T(g, "dayFail"),
+        W / 2, 92
+    );
+
+    const modeLabel = g.mode === "campaign"
+        ? T(g, "modeCampaign", g.day, TOTAL_LEVELS)
+        : T(g, "modeEndless", g.day - TOTAL_LEVELS);
+
+    ctx.fillStyle = "#f4e4c4";
+    ctx.font = "700 17px Nunito, sans-serif";
+    ctx.fillText(T(g, "dayLine", modeLabel, g.served, g.perfect, g.missed), W / 2, 132);
+
+    ctx.font = "800 27px Nunito, sans-serif";
+    ctx.fillStyle = "#f0c84a";
+    ctx.fillText(T(g, "dayCoins", g.earned, g.goal), W / 2, 176);
+
+    const calmCost = 40 + g.save.calmLv * 30;
+    const tipCost = 40 + g.save.tipLv * 30;
+    drawBtn(ctx, 190, 210, 270, 72,
+        g.save.calmLv >= 3 ? "#5c4636" : "#3d6ea8",
+        g.save.calmLv >= 3 ? T(g, "maxedCalm") : `${T(g, "calmName")}  ${calmCost}`,
+        T(g, "lv", g.save.calmLv, 3));
+    drawBtn(ctx, 500, 210, 270, 72,
+        g.save.tipLv >= 3 ? "#5c4636" : "#2f8f6b",
+        g.save.tipLv >= 3 ? T(g, "maxedTip") : `${T(g, "tipName")}  ${tipCost}`,
+        T(g, "lv", g.save.tipLv, 3));
+
+    ctx.font = "600 13px Nunito, sans-serif";
+    ctx.fillStyle = "#d9c4a4";
+    ctx.fillText(T(g, "dayHint"), W / 2, 306);
+
+    drawBtn(ctx, 330, 326, 300, 48, "#8a5a2b", T(g, "btnShop"),
+        T(g, "shopFromDay", g.save.trophies * 10, g.save.trophies));
+
+    ctx.fillStyle = "#d9c4a4";
+    ctx.font = "600 14px Nunito, sans-serif";
+    ctx.fillText(T(g, "curCoins", g.coins), W / 2, 398);
+
+    const action = finalClear ? T(g, "btnGoEndless")
+        : (g.mode === "endless" && passed) ? T(g, "btnKeepEndless")
+        : passed ? T(g, "btnNext") : T(g, "btnRetry");
+    drawBtn(ctx, 300, 414, 360, 66, finalClear ? "#2f8f6b" : "#c4522a", action,
+        finalClear ? T(g, "actionSubFinal") : T(g, "actionSub"));
+}
+
+function drawShop(ctx, g) {
+    ctx.fillStyle = "rgba(16,10,6,0.78)";
+    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = "#2a1a12";
+    roundRect(ctx, 150, 50, 660, 440, 18); ctx.fill();
+    ctx.strokeStyle = "#e8a317"; ctx.lineWidth = 3; ctx.stroke();
+
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#f0c84a";
+    ctx.font = g.lang === "en"
+        ? "800 30px Nunito, sans-serif"
+        : "800 34px 'ZCOOL KuaiLe', Nunito, sans-serif";
+    ctx.fillText(T(g, "shopTitle"), W / 2, 100);
+
+    ctx.fillStyle = "#f4e4c4";
+    ctx.font = "700 18px Nunito, sans-serif";
+    ctx.fillText(T(g, "shopPocket", g.coins), W / 2, 142);
+
+    ctx.font = "800 24px Nunito, sans-serif";
+    ctx.fillStyle = "#f0c84a";
+    ctx.fillText(T(g, "shopFame", g.save.trophies * 10, repName(g)), W / 2, 186);
+
+    ctx.fillStyle = "#f4e4c4";
+    ctx.font = "600 16px Nunito, sans-serif";
+    ctx.fillText(T(g, "shopCount", g.save.trophies), W / 2, 216);
+
+    const shown = Math.min(8, g.save.trophies);
+    const gap = 46;
+    const startX = W / 2 - ((shown - 1) * gap) / 2;
+    for (let i = 0; i < shown; i++) drawTrophy(ctx, startX + i * gap, 272, 1);
+
+    ctx.font = "600 14px Nunito, sans-serif";
+    ctx.fillStyle = "#d9c4a4";
+    ctx.fillText(T(g, "shopInfo1"), W / 2, 306);
+    ctx.fillText(T(g, "shopInfo2"), W / 2, 328);
+
+    const cost = trophyCost(g.save.trophies);
+    drawBtn(ctx, 200, 348, 250, 62, "#c4522a", T(g, "shopBuy", cost), T(g, "shopBuySub"));
+    drawBtn(ctx, 510, 348, 250, 62, "#5c4636", T(g, "shopLeave"), T(g, "shopLeaveSub"));
+
+    ctx.fillStyle = "#d9c4a4";
+    ctx.font = "600 13px Nunito, sans-serif";
+    ctx.fillText(T(g, "shopNote"), W / 2, 448);
+}
+
+function drawPause(ctx, g) {
+    ctx.fillStyle = "rgba(16,10,6,0.78)";
+    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = "#2a1a12";
+    roundRect(ctx, 240, 130, 480, 300, 18); ctx.fill();
+    ctx.strokeStyle = "#e8a317"; ctx.lineWidth = 3; ctx.stroke();
+
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#f0c84a";
+    ctx.font = g.lang === "en"
+        ? "800 32px Nunito, sans-serif"
+        : "800 38px 'ZCOOL KuaiLe', Nunito, sans-serif";
+    ctx.fillText(T(g, "pausedTitle"), W / 2, 200);
+
+    ctx.fillStyle = "#f4e4c4";
+    ctx.font = "600 16px Nunito, sans-serif";
+    ctx.fillText(T(g, "pausedHint"), W / 2, 232);
+
+    drawBtn(ctx, 330, 250, 300, 60, "#2f8f6b", T(g, "btnResume"), T(g, "btnResumeSub"));
+    drawBtn(ctx, 330, 326, 300, 60, "#8a5a2b", T(g, "btnHome"), T(g, "btnHomeSub"));
+}
+
+/* ============================= 挂载 ============================= */
+function mountGame(root) {
+    const canvas = document.createElement('canvas');
+    canvas.style.cssText =
+        'display:block;width:min(100vw, calc(100dvh * 960 / 540));height:auto;max-height:100dvh;aspect-ratio:960/540;touch-action:none;';
+    root.appendChild(canvas);
+
+    /* 金币输入框：用 HTML input 覆盖在画布上，兼容所有浏览器与移动端 */
+    const coinInput = document.createElement('input');
+    coinInput.type = 'text';
+    coinInput.inputMode = 'numeric';
+    coinInput.autocomplete = 'off';
+    coinInput.spellcheck = false;
+    coinInput.style.cssText =
+        'position:fixed;display:none;background:#1a120c;color:#f0c84a;' +
+        'border:2px solid #e8a317;border-radius:8px;outline:none;' +
+        'font-family:Nunito,"PingFang SC","Noto Sans SC",sans-serif;font-weight:800;' +
+        'padding:0 8px;text-align:right;z-index:9999;box-sizing:border-box;' +
+        'box-shadow:0 4px 16px rgba(0,0,0,0.5);';
+    document.body.appendChild(coinInput);
+
+    const g = createGame();
+    window.__cocoa = g;
+    g.ui = { canvas, coinInput };
+
+    coinInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+            e.preventDefault();
+            commitCoinInput(g);
+        } else if (e.key === 'Escape') {
+            e.preventDefault();
+            cancelCoinInput(g);
+        }
+    });
+    coinInput.addEventListener('blur', () => {
+        setTimeout(() => {
+            if (g.coinInputActive) commitCoinInput(g);
+        }, 40);
+    });
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const resize = () => {
+        const dpr = Math.min(2, window.devicePixelRatio || 1);
+        canvas.width = W * dpr;
+        canvas.height = H * dpr;
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        if (g.coinInputActive) cancelCoinInput(g);
+    };
+    resize();
+    window.addEventListener('resize', resize);
+
+    const down = (ev) => {
+        ev.preventDefault();
+        const r = canvas.getBoundingClientRect();
+        const x = ((ev.clientX - r.left) / r.width) * W;
+        const y = ((ev.clientY - r.top) / r.height) * H;
+        onPointer(g, x, y);
+    };
+    canvas.addEventListener('pointerdown', down);
+
+    let raf = 0, last = performance.now();
+    const loop = (now) => {
+        const dt = Math.min(0.05, (now - last) / 1000);
+        last = now;
+        step(g, dt);
+        ctx.save();
+        if (g.shake > 0) {
+            const m = g.shake * 8;
+            ctx.translate((Math.random() - .5) * m, (Math.random() - .5) * m);
+        }
+        drawScene(ctx, g);
+        ctx.restore();
+        raf = requestAnimationFrame(loop);
+    };
+    raf = requestAnimationFrame(loop);
+
+    window.addEventListener('beforeunload', () => {
+        cancelAnimationFrame(raf);
+        window.removeEventListener('resize', resize);
+        canvas.removeEventListener('pointerdown', down);
+        if (coinInput.parentNode) coinInput.parentNode.removeChild(coinInput);
+    });
+}
+mountGame(document.getElementById('game-root'));
+</script>
+</body>
+</html>
